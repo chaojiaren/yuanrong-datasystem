@@ -785,10 +785,10 @@ class TestKVClientMethods(unittest.TestCase):
                 self.assertEqual(bytes(lease.view), b"abcdefgh")
             with adopt.acquire_read(claim.shards["0/index"]) as lease:
                 self.assertEqual(bytes(lease.view), b"ZYXWVUTS")
+            self.assertEqual(reader.query_object_sizes([public_ref.key]), [8])
             adopt.close()
             adopt = None
             self.assertEqual(receiver.window_used, 0)
-            self.assertEqual(reader.query_object_sizes([public_ref.key]), [8])
         finally:
             if adopt is not None:
                 try:
