@@ -673,6 +673,67 @@ class TestKVClientMethods(unittest.TestCase):
         finally:
             store.purge_offline(["publish", "layer"])
 
+    def test_hisparse_request_handoff_live_single_node(self):
+        """Publish a request snapshot to a real single-node DS service and adopt it on the decoder side."""
+        reader = KVClient(self.host, self.port)
+        writer = KVClient(self.host, self.port, enable_local_cache=False)
+        reader.init()
+        writer.init()
+        suffix = self.random_str(12)
+        namespace = "req-" + suffix
+        ticket = "ticket-" + suffix
+        public_op = "public-" + suffix
+        publisher = HiSparseStore(reader, 8192, owner_client=writer, namespace=namespace, profile=True)
+        receiver = HiSparseStore(reader, 8192, owner_client=writer, namespace=namespace, profile=True)
+        source = publisher.private_request()
+        claim = None
+        adopt = None
+        refs = []
+        try:
+            private_ref = source.put("kv", b"abcdefgh")
+            public_ref = publisher.put(public_op, b"ZYXWVUTS")
+            refs = [private_ref, public_ref]
+            rows = {
+                "0/kv": (source.store, private_ref),
+                "0/index": (publisher, public_ref),
+            }
+            metadata = {"length": 8, "generation": 4, "valid": [255]}
+            publisher.publish_request(ticket, rows, metadata)
+            self.assertEqual(publisher.request_status(ticket), "offered")
+            source.close()
+
+            claim = receiver.claim_request(ticket, "receiver")
+            self.assertEqual(claim.metadata, metadata)
+            self.assertEqual(claim.shards["0/kv"], private_ref)
+            self.assertEqual(claim.shards["0/index"], public_ref)
+            adopt = claim.adopt()
+            claim.ack()
+            publisher.finish_request(ticket)
+
+            with adopt.acquire_read(claim.shards["0/kv"]) as lease:
+                self.assertEqual(bytes(lease.view), b"abcdefgh")
+            with adopt.acquire_read(claim.shards["0/index"]) as lease:
+                self.assertEqual(bytes(lease.view), b"ZYXWVUTS")
+            self.assertEqual(reader.query_object_sizes([public_ref.key]), [8])
+            adopt.close()
+            adopt = None
+            self.assertEqual(receiver.window_used, 0)
+        finally:
+            if adopt is not None:
+                try:
+                    adopt.close()
+                except Exception:
+                    pass
+            try:
+                source.close()
+            except Exception:
+                pass
+            if refs:
+                try:
+                    writer.delete([ref.key for ref in refs])
+                except Exception:
+                    pass
+
     @unittest.skipUnless(is_torch_exist, "Run when dependency is exist")
     def test_mcreate_mset_zero_copy(self):
         Context.set_trace_id("test_mcreate_mset_zero_copy")
