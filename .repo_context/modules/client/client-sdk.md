@@ -1282,6 +1282,6 @@ vector+set per failover call.
 
 ## Complete directory metadata queries
 
-- `KVClient.query_object_sizes` uses `QuerySize(..., requireComplete=true)` so missing or partial metadata replies fail instead of returning zero sizes; worker `QuerySize` skips requester location registration.
+- `KVClient.query_object_sizes` uses `QuerySize(..., requireComplete=true)` so failed or incomplete metadata replies fail instead of returning zero sizes; absent keys retain a 0 size, and worker `QuerySize` skips requester location registration.
 - `KVClient.get_object_locations` maps `GetObjMetaInfo` results to ordered `(size, worker_locations)` pairs under the client tenant.
 - Regression: `tests/python/test_kv_cache_client.py::TestKVClientMethods::test_query_object_sizes_and_locations`.
