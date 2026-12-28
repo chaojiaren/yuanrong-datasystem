@@ -260,6 +260,7 @@ class KVClient:
         client_args.append(enable_local_cache)
         client_args.append(data_placement_policy.value)
         self._client = ds.KVClient(*client_args)
+        self._tenant = tenant_id
 
     def init(self):
         """ Init a client to connect to a worker.
@@ -507,6 +508,22 @@ class KVClient:
         status = self._client.MSetTx(keys, vals, write_mode.value, ttl_second, existence_opt.value)
         if status.is_error():
             raise RuntimeError(status.to_string())
+
+    def query_object_sizes(self, keys):
+        """Return master-recorded sizes under this tenant, including objects backed only by L2."""
+        validator.check_args_types([["keys", keys, list]])
+        status, sizes = self._client.QueryObjectSizes(keys)
+        if status.is_error():
+            raise RuntimeError(status.to_string())
+        return sizes
+
+    def get_object_locations(self, keys):
+        """Return ordered (size, worker IDs) from the metadata directory."""
+        validator.check_args_types([["keys", keys, list]])
+        status, locations = self._client.GetObjectLocations(self._tenant, keys)
+        if status.is_error():
+            raise RuntimeError(status.to_string())
+        return locations
 
     def get_read_only_buffers(self, keys: list = None) -> List[ReadOnlyBuffer]:
         """ Get the values of all given keys.

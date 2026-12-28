@@ -1279,3 +1279,9 @@ vector+set per failover call.
   `tests/st/client/kv_cache/fast_isolation_guard_test.cpp`
   `FastIsolationGuardTest.LEVEL1_FailoverTrafficSpreadsToSurvivors` (manual external-cluster run against a
   coordinator-mode cluster; the bazel sandbox cannot launch ExternalCluster tests).
+
+## Complete directory metadata queries
+
+- `KVClient.query_object_sizes` uses `QuerySize(..., requireComplete=true)` so missing or partial metadata replies fail instead of returning zero sizes; worker `QuerySize` skips requester location registration.
+- `KVClient.get_object_locations` maps `GetObjMetaInfo` results to ordered `(size, worker_locations)` pairs under the client tenant.
+- Regression: `tests/python/test_kv_cache_client.py::TestKVClientMethods::test_query_object_sizes_and_locations`.

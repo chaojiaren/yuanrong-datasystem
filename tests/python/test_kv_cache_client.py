@@ -539,6 +539,27 @@ class TestKVClientMethods(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"The objectKeys size exceed 100000"):
             client.exist(keys_exceed)
 
+    def test_query_object_sizes_and_locations(self):
+        """
+        Features: Complete metadata sizes and worker locations without adding caller locations.
+        """
+        Context.set_trace_id("test_query_object_sizes_and_locations")
+        client = KVClient(self.host, self.port)
+        client.init()
+
+        key = self.random_str()
+        value = self.random_str(20)
+        client.set(key, value)
+
+        self.assertEqual(client.query_object_sizes([key]), [len(value)])
+        locations = client.get_object_locations([key])
+        self.assertEqual(len(locations), 1)
+        self.assertEqual(locations[0][0], len(value))
+        self.assertEqual(len(locations[0][1]), 1)
+
+        with self.assertRaises(RuntimeError):
+            client.query_object_sizes([self.random_str()])
+
     def test_expire(self):
         """
         Feature: Set expiration time for keys.
