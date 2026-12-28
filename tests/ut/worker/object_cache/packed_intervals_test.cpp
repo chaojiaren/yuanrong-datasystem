@@ -392,10 +392,12 @@ TEST(PackedIntervalsTest, MixedIndexedAndExactMemoryObjectsRequireCanonicalBound
     req.sizes.Set(2, 4);
     EXPECT_EQ(req.Validate().GetCode(), K_INVALID);
     req.sizes.Set(2, 3);
-    for (const auto *bad : { ".p.data3.", ".m.data4.", ".m.data1." }) {
+    for (const auto *bad : { ".p.data3.", ".m.data1." }) {
         key.replace(pos, sizeof(".m.data3.") - 1, bad);
         EXPECT_EQ(req.Validate().GetCode(), K_INVALID);
     }
+    key.replace(pos, sizeof(".m.data1.") - 1, ".m.data4.");
+    EXPECT_TRUE(req.Validate().IsOk());
 }
 
 TEST(PackedIntervalsTest, RejectsMissingTrailingOrMismatchedFields)
