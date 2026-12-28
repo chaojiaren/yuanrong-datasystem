@@ -260,6 +260,7 @@ class KVClient:
         client_args.append(enable_local_cache)
         client_args.append(data_placement_policy.value)
         self._client = ds.KVClient(*client_args)
+        self._endpoint = (host, port) if service_discovery is None and host else None
 
     def init(self):
         """ Init a client to connect to a worker.
@@ -507,6 +508,91 @@ class KVClient:
         status = self._client.MSetTx(keys, vals, write_mode.value, ttl_second, existence_opt.value)
         if status.is_error():
             raise RuntimeError(status.to_string())
+
+    @property
+    def supports_immutable_batch(self):
+        return self._endpoint is not None and callable(getattr(self._client, "SetImmutableBatch", None))
+
+    @property
+    def supports_immutable_confirmed(self):
+        return self._endpoint is not None and callable(getattr(self._client, "SetImmutableBatchConfirmed", None))
+
+    def set_immutable(self, key, val, *, durable=False, dependencies=()):
+        """Insert a contiguous byte buffer if the key is absent, preserving an existing value."""
+        validator.check_args_types([["key", key, str], ["durable", durable, bool]])
+        view = memoryview(val).cast("B")
+        mode = WriteMode.WRITE_THROUGH_L2_CACHE if durable else WriteMode.NONE_L2_CACHE
+        if self._endpoint is None:
+            raise ValueError("immutable writes require an explicit worker host and port")
+        if isinstance(dependencies, (str, bytes)):
+            raise TypeError("dependencies must be a collection of keys")
+        status = self._client.SetImmutable(key, view, mode.value, *self._endpoint, set(dependencies))
+        if status.is_error():
+            raise RuntimeError(status.to_string())
+
+    @staticmethod
+    def _immutable_entries(entries, *, frozen=False):
+        keys, buffers = [], []
+        for key, value in entries:
+            if not isinstance(key, str) or not key or len(keys) >= 256:
+                raise ValueError("invalid immutable key or batch larger than 256")
+            view = memoryview(value).cast("B")
+            if not view.nbytes:
+                raise ValueError("empty immutable object")
+            keys.append(key)
+            if frozen and not view.readonly:
+                raise ValueError("frozen immutable writes require read-only buffers")
+            buffers.append(view if frozen or isinstance(view.obj, bytes) else memoryview(bytes(view)))
+        if not keys or len(set(keys)) != len(keys):
+            raise ValueError("expected a nonempty batch of distinct keys")
+        return keys, buffers
+
+    def set_immutable_batch(self, entries, *, durable=False):
+        """Submit 1–256 independent fixed-owner NX writes, checking every native status.
+
+        Existing values are preserved. The group is not atomic. Verify record contents
+        separately and reconcile an uncertain response before reusing an operation.
+        """
+        if not self.supports_immutable_batch:
+            raise NotImplementedError("fixed-owner immutable batches require the new client binding")
+        if type(durable) is not bool:
+            raise TypeError("durable must be bool")
+        keys, buffers = self._immutable_entries(entries)
+        mode = WriteMode.WRITE_THROUGH_L2_CACHE if durable else WriteMode.NONE_L2_CACHE
+        statuses = self._client.SetImmutableBatch(keys, buffers, mode.value, *self._endpoint)
+        if len(statuses) != len(keys):
+            raise RuntimeError("incomplete immutable batch response")
+        failures = [idx for idx, status in enumerate(statuses) if status.is_error()]
+        if failures:
+            raise RuntimeError(f"immutable batch failed at indices {failures}: {statuses[failures[0]].to_string()}")
+
+    def set_immutable_batch_confirmed(self, entries, *, durable=False, frozen=False):
+        """Return (created, installed) per independent NX write, in input order.
+
+        Only a confirmed new publication sets created. Existing keys, retries and
+        older servers require reconciliation. With frozen=True, callers must prohibit
+        all alias writes until this call finishes.
+        """
+        if type(durable) is not bool or type(frozen) is not bool:
+            raise TypeError("durable and frozen must be bool")
+        if not self.supports_immutable_confirmed:
+            raise NotImplementedError("creation outcomes require a fixed owner and matching native bindings")
+        keys, buffers = self._immutable_entries(entries, frozen=frozen)
+        mode = WriteMode.WRITE_THROUGH_L2_CACHE if durable else WriteMode.NONE_L2_CACHE
+        replies = self._client.SetImmutableBatchConfirmed(keys, buffers, mode.value, *self._endpoint)
+        if len(replies) != len(keys):
+            raise RuntimeError("incomplete immutable creation response")
+        results = []
+        for index, reply in enumerate(replies):
+            if not isinstance(reply, tuple) or len(reply) != 3:
+                raise RuntimeError("invalid immutable creation response")
+            status, created, installed = reply
+            if status.is_error():
+                raise RuntimeError(f"immutable write failed at index {index}: {status.to_string()}")
+            if type(created) is not bool or installed is not False:
+                raise RuntimeError("invalid immutable creation response")
+            results.append((created, installed))
+        return results
 
     def get_read_only_buffers(self, keys: list = None) -> List[ReadOnlyBuffer]:
         """ Get the values of all given keys.

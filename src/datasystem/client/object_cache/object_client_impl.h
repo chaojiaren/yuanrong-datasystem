@@ -99,6 +99,7 @@ struct P2PPeer {
 };
 
 struct FullParam : public CreateParam {
+    bool *created = nullptr;
     WriteMode writeMode = WriteMode::NONE_L2_CACHE;
     uint32_t ttlSecond = 0;
     ExistenceOpt existence = ExistenceOpt::NONE;
@@ -336,6 +337,9 @@ public:
      *         K_INVALID: the key or val is empty.
      */
     Status Set(const std::string &key, const StringView &val, const SetParam &setParam);
+    Status SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
+                                const HostPort &owner, const std::unordered_set<std::string> &dependencies,
+                                bool *created = nullptr);
 
     /** @brief Reserve and publish one binary suffix on the routed primary Worker. */
     Status Append(const std::string &key, const StringView &suffix, const AppendParam &param);

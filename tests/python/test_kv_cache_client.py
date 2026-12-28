@@ -539,6 +539,43 @@ class TestKVClientMethods(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"The objectKeys size exceed 100000"):
             client.exist(keys_exceed)
 
+    def test_immutable_nx_confirmed(self):
+        """
+        Features: Fixed-owner immutable NX writes preserve existing values and report created receipts.
+        """
+        Context.set_trace_id("test_immutable_nx_confirmed")
+        client = KVClient(self.host, self.port, enable_local_cache=False)
+        client.init()
+        self.assertTrue(client.supports_immutable_batch)
+        self.assertTrue(client.supports_immutable_confirmed)
+
+        key = self.random_str()
+        other = self.random_str()
+        existing = self.random_str()
+        fresh = self.random_str()
+        missing = [key, other, existing, fresh]
+        try:
+            client.set(existing, b"keep")
+            client.set_immutable(key, b"one")
+            client.set_immutable(key, b"two")
+            self.assertEqual(client.get([key]), [b"one"])
+            client.set_immutable_batch([(other, b"abc")])
+            self.assertEqual(client.get([other]), [b"abc"])
+            self.assertEqual(
+                client.set_immutable_batch_confirmed([(fresh, b"new"), (existing, b"old")]),
+                [(True, False), (False, False)],
+            )
+            self.assertEqual(client.get([fresh, existing]), [b"new", b"keep"])
+            self.assertEqual(
+                client.set_immutable_batch_confirmed([(fresh, b"ignored")]),
+                [(False, False)],
+            )
+            self.assertEqual(client.get([fresh]), [b"new"])
+        finally:
+            for item in missing:
+                if client.exist([item]) == [True]:
+                    client.delete([item])
+
     def test_expire(self):
         """
         Feature: Set expiration time for keys.

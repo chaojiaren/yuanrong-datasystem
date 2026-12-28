@@ -19,6 +19,8 @@
  */
 #include <map>
 #include <memory>
+#include <tuple>
+#include <unordered_set>
 
 #include <pybind11/numpy.h>
 
@@ -37,6 +39,75 @@ using datasystem::object_cache::FullParam;
 namespace datasystem {
 namespace {
 constexpr char K_MSETTX_DEPRECATED_MSG[] = "MSetTx is a deprecated API and is no longer supported.";
+constexpr size_t MAX_IMMUTABLE_BATCH_SIZE = 256;
+
+Status SetImmutableEntry(ObjectClientImpl &client, const std::string &key, const py::buffer_info &info, WriteMode mode,
+                         const HostPort &owner, const std::unordered_set<std::string> &dependencies,
+                         bool *created = nullptr)
+{
+    TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
+    StringView bytes(reinterpret_cast<const char *>(info.ptr), info.size);
+    auto access = AccessRecorder::Object(AccessRecorderKey::DS_KV_CLIENT_SET);
+    auto rc = client.SetImmutableOnWorker(key, bytes, mode, owner, dependencies, created);
+    access.ObjectKeyRef(key).WriteModeProvider([mode] { return static_cast<int>(mode); })
+        .Existence(static_cast<int>(ExistenceOpt::NX)).Result(rc).DataSize(info.size).Record();
+    return rc;
+}
+
+std::vector<py::buffer_info> ImmutableBuffers(const std::vector<std::string> &keys,
+                                               const std::vector<py::buffer> &values)
+{
+    if (keys.empty() || keys.size() > MAX_IMMUTABLE_BATCH_SIZE || keys.size() != values.size()) {
+        throw py::value_error("Invalid fixed-owner immutable batch size");
+    }
+    std::vector<py::buffer_info> buffers;
+    buffers.reserve(values.size());
+    for (const auto &value : values) {
+        auto info = value.request();
+        if (info.ndim != 1 || info.itemsize != 1 || info.strides.front() != 1 || info.size == 0) {
+            throw py::value_error("SetImmutableBatch requires nonempty contiguous bytes");
+        }
+        buffers.emplace_back(std::move(info));
+    }
+    return buffers;
+}
+
+std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmed(
+    ObjectClientImpl &client, const std::vector<std::string> &keys, const std::vector<py::buffer> &values,
+    WriteMode mode, const std::string &host, int port)
+{
+    auto buffers = ImmutableBuffers(keys, values);
+    for (const auto &buffer : buffers) {
+        if (!buffer.readonly) {
+            throw py::value_error("SetImmutableBatchConfirmed requires read-only buffers");
+        }
+    }
+    std::vector<std::tuple<Status, bool, bool>> results;
+    results.reserve(keys.size());
+    const HostPort owner(host, port);
+    py::gil_scoped_release release;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        bool created = false;
+        auto rc = SetImmutableEntry(client, keys[i], buffers[i], mode, owner, {}, &created);
+        results.emplace_back(std::move(rc), created, false);
+    }
+    return results;
+}
+
+std::vector<Status> SetImmutableBatch(ObjectClientImpl &client, const std::vector<std::string> &keys,
+                                      const std::vector<py::buffer> &values, WriteMode mode, const std::string &host,
+                                      int port)
+{
+    auto buffers = ImmutableBuffers(keys, values);
+    std::vector<Status> results;
+    results.reserve(keys.size());
+    const HostPort owner(host, port);
+    py::gil_scoped_release release;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        results.emplace_back(SetImmutableEntry(client, keys[i], buffers[i], mode, owner, {}));
+    }
+    return results;
+}
 
 ConnectOptions BuildKvConnectOptions(const std::string &host, int32_t port, int32_t connectTimeoutMs,
                                      const std::string &token, const std::string &clientPublicKey,
@@ -289,6 +360,18 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
                     .Record();
                 return rc;
              })
+        .def("SetImmutable",
+             [](ObjectClientImpl &client, const std::string &key, const py::buffer &value, WriteMode mode,
+                const std::string &host, int port, const std::unordered_set<std::string> &dependencies) {
+                 py::buffer_info info(value.request());
+                 if (info.ndim != 1 || info.itemsize != 1 || info.strides.front() != 1) {
+                     throw py::value_error("SetImmutable requires contiguous bytes");
+                 }
+                 py::gil_scoped_release release;
+                 return SetImmutableEntry(client, key, info, mode, HostPort(host, port), dependencies);
+             })
+        .def("SetImmutableBatch", &SetImmutableBatch)
+        .def("SetImmutableBatchConfirmed", &SetImmutableBatchConfirmed)
         .def("SetValue",
              [](ObjectClientImpl &client, const py::buffer &val, WriteMode writeMode, uint32_t ttlSecond) {
                 TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();

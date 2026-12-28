@@ -3598,6 +3598,41 @@ Status ObjectClientImpl::MSet(const std::vector<std::shared_ptr<Buffer>> &buffer
     return rc.IsError() ? rc : routedRc;
 }
 
+Status ObjectClientImpl::SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
+                                              const HostPort &owner,
+                                              const std::unordered_set<std::string> &dependencies, bool *created)
+{
+    if (created) {
+        *created = false;
+    }
+    CHECK_FAIL_RETURN_STATUS(!owner.Empty() && !value.empty(), K_INVALID, "Immutable writes require owner and bytes");
+    CHECK_FAIL_RETURN_STATUS(mode == WriteMode::NONE_L2_CACHE || mode == WriteMode::WRITE_THROUGH_L2_CACHE,
+                             K_INVALID, "Invalid immutable write mode");
+    std::shared_lock<std::shared_timed_mutex> shutdownLck(shutdownMux_);
+    RETURN_IF_NOT_OK(IsClientReady());
+    RETURN_IF_NOT_OK(CheckValidObjectKey(key));
+    CHECK_FAIL_RETURN_STATUS(dependencies.count(key) == 0 && Validator::IsBatchSizeUnderLimit(dependencies.size()),
+                             K_INVALID, "Invalid immutable object dependencies");
+    for (const auto &dependency : dependencies) {
+        RETURN_IF_NOT_OK(CheckValidObjectKey(dependency));
+    }
+    RETURN_IF_NOT_OK(CheckLocalUbNodeAdmission());
+    AccessTransportTracker::Reset();
+    PerfPoint perfPoint(PerfKey::CLIENT_PUT_OBJECT);
+    ApiDeadlineGuard deadlineGuard(requestTimeoutMs_);
+    GetRequestContext()->reqTimeoutDuration.InitUs(ApiDeadline::Instance().ApiRemainingUs());
+    FullParam param;
+    param.created = created;
+    param.writeMode = mode;
+    param.consistencyType = ConsistencyType::CAUSAL;
+    SetRouteContext route;
+    RETURN_IF_NOT_OK(BuildSetRouteContext(owner, route));
+    client::TransportSetResult result;
+    SetFailureStage stage = SetFailureStage::CREATE;
+    return ProcessTransportPut(key, reinterpret_cast<const uint8_t *>(value.data()), value.size(), param, dependencies, 0,
+                               static_cast<int>(ExistenceOpt::NX), route, stage, result, requestTimeoutMs_);
+}
+
 Status ObjectClientImpl::Set(const std::string &key, const StringView &val, const SetParam &setParam)
 {
     return Set(key, val, setParam, 0);
@@ -7112,8 +7147,12 @@ Status ObjectClientImpl::ProcessTransportPut(const std::string &objectKey, const
     setParam.ttlSecond = ttlSecond;
     setParam.existence = static_cast<ExistenceOpt>(existence);
     setParam.subTimeoutMs = subTimeoutMs;
+    setParam.wantCreated = param.created != nullptr;
     failureStage = SetFailureStage::PUBLISH;
     Status setRc = transportLayer_->Set(*buffer, setParam, transportResult);
+    if (setRc.IsOk() && param.created) {
+        *param.created = transportResult.rsp.created();
+    }
     if (setRc.GetCode() == K_URMA_NEED_CONNECT) {
         // TransportLayer returns this only after same-worker UB reconnect failed, before Publish was sent.
         failureStage = SetFailureStage::TRANSFER;

@@ -1279,3 +1279,10 @@ vector+set per failover call.
   `tests/st/client/kv_cache/fast_isolation_guard_test.cpp`
   `FastIsolationGuardTest.LEVEL1_FailoverTrafficSpreadsToSurvivors` (manual external-cluster run against a
   coordinator-mode cluster; the bazel sandbox cannot launch ExternalCluster tests).
+
+## Fixed-owner immutable NX writes
+
+- `KVClient.set_immutable` / `set_immutable_batch` / `set_immutable_batch_confirmed` require an explicit worker `host:port` endpoint and use the transport publish path pinned to that fixed owner with `ExistenceOpt::NX`.
+- `PublishReqPb.want_created` asks the worker to report whether this publish created metadata; the master returns `created` only for an NX create (`CreateMeta`), the worker validates the new SHM object before returning it, and retries clear any stale created receipt.
+- `SetImmutableBatchConfirmed` takes read-only buffers and returns `(created, installed)` per key; commit-and-bind grant installation is a later native-read slice, so `installed` is always `false` here.
+- Regression: `tests/python/test_immutable_writes.py` and `tests/python/test_kv_cache_client.py::TestKVClientMethods::test_immutable_nx_confirmed`.
