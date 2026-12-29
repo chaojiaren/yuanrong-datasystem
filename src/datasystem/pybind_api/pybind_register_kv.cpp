@@ -227,6 +227,38 @@ std::pair<Status, std::vector<std::shared_ptr<StateValueBuffer>>> ReadIntervals(
     access.Result(rc).DataSize(totalSize).Record();
     return std::make_pair(rc, std::move(result));
 }
+
+std::pair<Status, std::vector<std::shared_ptr<StateValueBuffer>>> ReadPackedIntervals(
+    ObjectClientImpl &client, const std::vector<ByteInterval> &intervals)
+{
+    TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
+    std::vector<object_cache::ReadRangeParam> params;
+    params.reserve(intervals.size());
+    for (const auto &[key, offset, size] : intervals) {
+        if (size == 0 || offset > std::numeric_limits<uint64_t>::max() - size) {
+            throw py::value_error("Invalid byte range in packed interval batch");
+        }
+        params.push_back({ key, offset, size });
+    }
+    std::vector<Optional<Buffer>> buffers;
+    std::vector<std::shared_ptr<StateValueBuffer>> result;
+    uint64_t totalSize = 0;
+    auto access = AccessRecorder::Object(AccessRecorderKey::DS_KV_CLIENT_GET);
+    auto rc = client.ReadPackedIntervals(params, buffers);
+    if (rc.IsOk()) {
+        result.reserve(buffers.size());
+        for (auto &buffer : buffers) {
+            if (!buffer) {
+                result.emplace_back(nullptr);
+                continue;
+            }
+            totalSize += buffer.value().GetSize();
+            result.emplace_back(std::make_shared<StateValueBuffer>(std::make_shared<Buffer>(std::move(buffer.value()))));
+        }
+    }
+    access.Result(rc).DataSize(totalSize).Record();
+    return std::make_pair(rc, std::move(result));
+}
 }  // namespace
 
 PybindDefineRegisterer g_pybind_define_f_StateValueBuffer(
@@ -465,6 +497,7 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
                 return std::make_pair(lastRc, std::move(vals));
              })
         .def("ReadIntervals", &ReadIntervals)
+        .def("ReadPackedIntervals", &ReadPackedIntervals)
         .def("GetReadOnlyBuffers",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys) {
                 TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();

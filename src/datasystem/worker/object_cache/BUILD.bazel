@@ -702,6 +702,7 @@ ds_cc_library(
         "worker_worker_oc_service_impl.cpp",
     ],
     deps = [
+        ":packed_intervals",
         "//src/datasystem/worker/object_cache/service:worker_oc_service_append_impl",
         ":cache_hit_info",
         "//src/datasystem/worker:worker_flags",
@@ -800,4 +801,21 @@ ds_cc_library(
         "//src/datasystem/common/util:request_context",
     ],
     alwayslink = True,
+)
+
+ds_cc_library(
+    name = "interval_owner_hints",
+    hdrs = ["interval_owner_hints.h"],
+)
+
+ds_cc_library(
+    name = "packed_intervals",
+    hdrs = ["packed_intervals.h"],
+    deps = [
+        ":interval_owner_hints",
+        ":object_kv",
+        "//src/datasystem/common/object_cache:shm_guard",
+        "//src/datasystem/common/rpc:rpc_message",
+        "//src/datasystem/protos:worker_object_cc_proto",
+    ],
 )

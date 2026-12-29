@@ -7,12 +7,17 @@ from unittest.mock import Mock
 from yr.datasystem.kv_client import KVClient
 
 
+def memory_key(prefix, length, middle="data2"):
+    return f"hs1.{prefix * 64}.m.{middle}.{'b' * 64}.{length}.{'c' * 64}"
+
+
 class IntervalReadsTest(unittest.TestCase):
     def setUp(self):
         self.client = KVClient.__new__(KVClient)
         self.client._interval_reads_enabled = True
-        self.client._client = Mock(spec=["ReadIntervals"])
+        self.client._client = Mock(spec=["ReadIntervals", "ReadPackedIntervals"])
         self.read = self.client._client.ReadIntervals
+        self.packed = self.client._client.ReadPackedIntervals
         self.ok = Mock()
         self.ok.is_error.return_value = False
 
@@ -84,6 +89,52 @@ class IntervalReadsTest(unittest.TestCase):
         self.client._client.ReadIntervals.return_value = (self.ok, [])
         with self.assertRaisesRegex(RuntimeError, "result count"):
             self.client.read_intervals([("k", 0, 1)])
+
+    def test_packed_read_slices_sorted_group(self):
+        self.assertTrue(self.client.supports_packed_intervals())
+        self.client.set_packed_intervals(True)
+        key = memory_key("a", 16)
+        output = self.buffer(6)
+        self.packed.return_value = (self.ok, [output])
+
+        result = self.client.read_intervals([(key, 6, 2), (key, 0, 4)])
+
+        self.assertEqual(result.native_calls, 1)
+        self.assertEqual(len(result), 2)
+        self.assertEqual([(item.start, item.end) for item in result], [(4, 6), (0, 4)])
+        self.read.assert_not_called()
+        call = self.packed.call_args.args[0]
+        self.assertEqual(call, [(key, 0, 4), (key, 6, 2)])
+
+    def test_packed_singletons_use_regular_round(self):
+        self.client.set_packed_intervals(True)
+        key = memory_key("d", 8)
+        output = self.buffer(3)
+        self.read.return_value = (self.ok, [output])
+
+        result = self.client.read_intervals([(key, 1, 3)])
+
+        self.assertEqual(result.native_calls, 1)
+        self.assertEqual(self.read.call_args.args[0], [(key, 1, 3)])
+        self.packed.assert_not_called()
+
+    def test_packed_rejects_bad_key_overlap_and_missing_binding(self):
+        key = memory_key("e", 16)
+        self.client.set_packed_intervals(True)
+        for intervals in (
+            [("plain", 0, 1), ("plain", 1, 1)],
+            [(key, 2, 4), (key, 4, 2)],
+            [(key, 0, 17), (key, 17, 1)],
+        ):
+            with self.subTest(intervals=intervals), self.assertRaises(ValueError):
+                self.client.read_intervals(intervals)
+        self.packed.assert_not_called()
+
+        self.client._client = Mock(spec=["ReadIntervals"])
+        self.assertFalse(self.client.supports_packed_intervals())
+        with self.assertRaises(RuntimeError):
+            self.client.set_packed_intervals(True)
+        self.assertTrue(self.client.packed_intervals)
 
 
 if __name__ == "__main__":

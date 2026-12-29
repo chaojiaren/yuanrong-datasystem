@@ -570,6 +570,31 @@ class TestKVClientMethods(unittest.TestCase):
                 if client.exist([item]) == [True]:
                     client.delete([item])
 
+    def test_read_packed_intervals_exact(self):
+        """
+        Features: Packed reads return interleaved key ranges in input order with one native call.
+        """
+        Context.set_trace_id("test_read_packed_intervals_exact")
+        client = KVClient(self.host, self.port)
+        client.init()
+        self.assertTrue(client.supports_packed_intervals())
+        key = "hs1." + "d" * 64 + ".m.data2." + "e" * 64 + ".16." + "f" * 64
+        data = b"0123456789abcdef"
+        try:
+            client.set(key, data)
+            client.set_packed_intervals(True)
+            parts = client.read_intervals([(key, 6, 2), (key, 0, 4)])
+            self.assertEqual([bytes(part.immutable_data()) for part in parts], [data[6:8], data[0:4]])
+            self.assertEqual(parts.native_calls, 1)
+
+            full = client.read_intervals([(key, 0, 8), (key, 8, 8)])
+            self.assertEqual(full.native_calls, 1)
+            self.assertEqual(bytes(full.compact_view(0, 2)), data)
+        finally:
+            client.set_packed_intervals(False)
+            if client.exist([key]) == [True]:
+                client.delete([key])
+
     def test_expire(self):
         """
         Feature: Set expiration time for keys.

@@ -306,6 +306,8 @@ public:
     Status Get(const std::vector<std::string> &objectKeys, int64_t subTimeoutMs, std::vector<Optional<Buffer>> &buffers,
                bool queryL2Cache = true, int32_t requestTimeoutMs = 0);
     Status Read(const std::vector<ReadRangeParam> &readParams, std::vector<Optional<Buffer>> &buffers);
+    Status ReadPackedIntervals(const std::vector<ReadRangeParam> &intervals,
+                               std::vector<Optional<Buffer>> &buffers);
 
     /**
      * @brief Invoke worker client to get an object.
