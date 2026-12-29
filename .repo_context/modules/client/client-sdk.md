@@ -1302,3 +1302,7 @@ vector+set per failover call.
 - With `set_packed_intervals(True)`, `KVClient.read_intervals` groups repeated intervals for one `hs1` data2/data3/data4 memory key into one packed `GetReqPb` (`read_interval_counts`, flat offsets/sizes) and returns ordered `_IntervalSlice` views; all-singleton batches still use the regular interval round.
 - Client `ReadPackedIntervals` validates protocol v1 replies and payload-part assignment; worker `GetPacked` pins and copies local objects or fetches packed ranges from remote owners via `BatchGetObjectRemote` v1. Bounds are 256 intervals/key, 10000 total, 64 MiB; legacy workers reject nonempty packed requests without retry.
 - Regression: `tests/python/test_interval_reads.py` and `tests/python/test_kv_cache_client.py::TestKVClientMethods::test_read_packed_intervals_exact`.
+## Native row planning primitives
+
+- `common/object_cache/native_row_plan.h` selects dense row destinations, validates layouts/slices/bounds and emits compact parent-grouped interval plans; `native_row_index.h` maintains per-domain extent grants, row tables and lookup reads with explicit release/retire checks.
+- Regression: `tests/ut/worker/object_cache/native_row_plan_test.cpp` (`NativeRows.*`, `NativeRowIndex.*`; URMA rail scheduling test excluded from this slice).

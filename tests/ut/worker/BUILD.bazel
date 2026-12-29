@@ -6,6 +6,12 @@ load("//bazel:build_defs.bzl", "ds_cc_test", "ds_cc_test_library")
 package(default_visibility = ["//visibility:public"])
 
 ds_cc_test(
+    name = "native_row_plan_test",
+    srcs = ["object_cache/native_row_plan_test.cpp"],
+    deps = ["//src/datasystem/common/object_cache:common_object_cache"],
+)
+
+ds_cc_test(
     name = "data_worker_options_test",
     srcs = ["data_worker_options_test.cpp"],
     deps = [
