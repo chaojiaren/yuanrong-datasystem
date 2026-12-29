@@ -455,7 +455,8 @@ Status UrmaManager::GetOrCreatePortHealthMonitor(std::shared_ptr<UbPortHealthMon
     CHECK_FAIL_RETURN_STATUS(urmaResource_ != nullptr && urmaResource_->GetContext() != nullptr, K_NOT_READY,
                              "URMA context is not initialized for port status query");
     clientPortHealthAdmissionState_.store(0, std::memory_order_release);
-    auto provider = std::make_shared<UrmaPortStatusProvider>(urmaResource_->GetContext());
+    auto provider = std::make_shared<UrmaPortStatusProvider>(
+        urmaResource_->GetContext(), urmaResource_->IsBonding() ? nullptr : urmaResource_->GetDevice());
     const auto owner = clientMode_.load(std::memory_order_acquire) ? UbPortHealthOwner::CLIENT
                                                                 : UbPortHealthOwner::WORKER;
     auto observer = std::make_shared<ClientPortHealthAdmissionObserver>(clientPortHealthAdmissionState_);

@@ -172,6 +172,8 @@ Status UrmaContext::Create(urma_device_t *device, uint32_t eidIndex, std::unique
 {
     LOG(INFO) << "urma_create_context with eidIndex:" << eidIndex;
     CHECK_FAIL_RETURN_STATUS(device != nullptr, K_INVALID, "URMA device is null");
+    device_ = device;
+    isBonding_ = isBondingDevice;
     auto *raw = ds_urma_create_context(device, eidIndex);
     if (raw == nullptr) {
         RETURN_STATUS(K_URMA_ERROR, FormatString("Failed to urma create context, errno = %d", errno));
@@ -1167,6 +1169,8 @@ void UrmaResource::Clear()
         std::lock_guard<std::mutex> lock(jettyPoolMutex_);
         sendJettyPool_.Clear();
     }
+    device_ = nullptr;
+    isBonding_ = false;
     jettyPriority_ = 0;
     if (unsafeJettyCount != 0) {
         RetainUrmaProviderDependenciesUntilProcessExit(std::move(context_), std::move(jfce_), std::move(jfc_));

@@ -31,7 +31,7 @@ namespace datasystem {
  */
 class UrmaPortStatusProvider : public IUbPortStatusProvider {
 public:
-    explicit UrmaPortStatusProvider(void *urmaContext);
+    explicit UrmaPortStatusProvider(void *urmaContext, void *physicalDevice = nullptr);
     ~UrmaPortStatusProvider() override = default;
 
     UrmaPortStatusProvider(const UrmaPortStatusProvider &) = delete;
@@ -43,6 +43,7 @@ public:
 
 private:
     void *urmaContext_;
+    void *physicalDevice_{ nullptr };
 };
 
 }  // namespace datasystem

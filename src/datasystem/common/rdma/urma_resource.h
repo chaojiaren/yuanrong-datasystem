@@ -141,7 +141,7 @@ public:
     ~UrmaEvent() override
     {
         if (srcChipInflightCounter_ != nullptr) {
-            const auto previous = srcChipInflightCounter_->fetch_sub(1, std::memory_order_relaxed);
+            [[maybe_unused]] const auto previous = srcChipInflightCounter_->fetch_sub(1, std::memory_order_relaxed);
 #ifdef WITH_TESTS
             if (observeGatherInflightDrain_ && previous == 1) {
                 INJECT_POINT_NO_RETURN("UrmaManager.GatherInflightCountersDrained");
@@ -1110,6 +1110,16 @@ public:
      */
     Status Init(urma_device_t *device, uint32_t eidIndex, bool isBondingDevice = false);
 
+    bool IsBonding() const
+    {
+        return isBonding_;
+    }
+
+    urma_device_t *GetDevice() const
+    {
+        return device_;
+    }
+
     Status InitPipelineH2DEnv();
 
     /**
@@ -1375,6 +1385,8 @@ private:
 
     const urma_token_t urmaToken_ = { 0xACFE };  // default token
     uint8_t jettyPriority_ = 0;
+    bool isBonding_ = false;
+    urma_device_t *device_ = nullptr;
     urma_device_attr_t urmaDeviceAttribute_ = {};
     std::unique_ptr<UrmaContext> context_;
     std::unique_ptr<UrmaJfce> jfce_;
