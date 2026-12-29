@@ -172,8 +172,6 @@ Status UrmaContext::Create(urma_device_t *device, uint32_t eidIndex, std::unique
 {
     LOG(INFO) << "urma_create_context with eidIndex:" << eidIndex;
     CHECK_FAIL_RETURN_STATUS(device != nullptr, K_INVALID, "URMA device is null");
-    device_ = device;
-    isBonding_ = isBondingDevice;
     auto *raw = ds_urma_create_context(device, eidIndex);
     if (raw == nullptr) {
         RETURN_STATUS(K_URMA_ERROR, FormatString("Failed to urma create context, errno = %d", errno));
@@ -979,6 +977,8 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
     Clear();
     shuttingDown_.store(false, std::memory_order_release);
     CHECK_FAIL_RETURN_STATUS(device != nullptr, K_INVALID, "URMA device is null");
+    device_ = device;
+    isBonding_ = isBondingDevice;
     urma_status_t ret = ds_urma_query_device(device, &urmaDeviceAttribute_);
     if (ret != URMA_SUCCESS) {
         RETURN_STATUS(K_URMA_ERROR, FormatString("Failed to urma query device, ret = %d", ret));
