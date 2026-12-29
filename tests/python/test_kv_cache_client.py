@@ -575,6 +575,26 @@ class TestKVClientMethods(unittest.TestCase):
             for item in missing:
                 if client.exist([item]) == [True]:
                     client.delete([item])
+    def test_query_object_sizes_and_locations(self):
+        """
+        Features: Complete metadata sizes and worker locations without adding caller locations.
+        """
+        Context.set_trace_id("test_query_sizes_locations")
+        client = KVClient(self.host, self.port)
+        client.init()
+
+        key = self.random_str()
+        missing = self.random_str()
+        value = self.random_str(20)
+        client.set(key, value)
+
+        self.assertEqual(client.query_object_sizes([key]), [len(value)])
+        self.assertEqual(client.query_object_sizes([key, missing]), [len(value), 0])
+        locations = client.get_object_locations([key, missing])
+        self.assertEqual(len(locations), 2)
+        self.assertEqual(locations[0][0], len(value))
+        self.assertEqual(len(locations[0][1]), 1)
+        self.assertEqual(locations[1], (0, []))
 
     def test_expire(self):
         """

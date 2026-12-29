@@ -372,6 +372,24 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
              })
         .def("SetImmutableBatch", &SetImmutableBatch)
         .def("SetImmutableBatchConfirmed", &SetImmutableBatchConfirmed)
+        .def("QueryObjectSizes",
+             [](ObjectClientImpl &client, const std::vector<std::string> &keys) {
+                 py::gil_scoped_release release;
+                 std::vector<uint64_t> sizes;
+                 auto rc = client.QuerySize(keys, sizes, true);
+                 return std::make_pair(rc, std::move(sizes));
+             })
+        .def("GetObjectLocations",
+             [](ObjectClientImpl &client, const std::string &tenant, const std::vector<std::string> &keys) {
+                 py::gil_scoped_release release;
+                 std::vector<ObjMetaInfo> meta;
+                 auto rc = client.GetObjMetaInfo(tenant, keys, meta);
+                 std::vector<std::pair<uint64_t, std::vector<std::string>>> result;
+                 for (auto &item : meta) {
+                     result.emplace_back(item.objSize, std::move(item.locations));
+                 }
+                 return std::make_pair(rc, std::move(result));
+             })
         .def("SetValue",
              [](ObjectClientImpl &client, const py::buffer &val, WriteMode writeMode, uint32_t ttlSecond) {
                 TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();

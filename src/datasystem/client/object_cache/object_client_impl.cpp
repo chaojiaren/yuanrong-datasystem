@@ -3970,6 +3970,12 @@ Status ObjectClientImpl::MultiPublish(const std::vector<std::shared_ptr<Buffer>>
 
 Status ObjectClientImpl::QuerySize(const std::vector<std::string> &objectKeys, std::vector<uint64_t> &outSizes)
 {
+    return QuerySize(objectKeys, outSizes, false);
+}
+
+Status ObjectClientImpl::QuerySize(const std::vector<std::string> &objectKeys, std::vector<uint64_t> &outSizes,
+                                   bool requireComplete)
+{
     RETURN_IF_NOT_OK(IsClientReady());
     ApiDeadlineGuard deadlineGuard(requestTimeoutMs_);
     RETURN_IF_NOT_OK(CheckValidObjectKeyVector(objectKeys));
@@ -3993,11 +3999,16 @@ Status ObjectClientImpl::QuerySize(const std::vector<std::string> &objectKeys, s
         outSizes.emplace_back(size);
     }
 
+    auto recvRc = Status(static_cast<StatusCode>(rsp.last_rc().error_code()), rsp.last_rc().error_msg());
+    if (requireComplete) {
+        RETURN_IF_NOT_OK(recvRc);
+        CHECK_FAIL_RETURN_STATUS(outSizes.size() == objectKeys.size(), K_RUNTIME_ERROR, "Incomplete QuerySize reply");
+        return Status::OK();
+    }
     if (!isAllZero) {
         return Status::OK();
     }
 
-    auto recvRc = Status(static_cast<StatusCode>(rsp.last_rc().error_code()), rsp.last_rc().error_msg());
     return recvRc.IsOk() ? Status(StatusCode::K_NOT_FOUND, "All objects are not found!") : recvRc;
 }
 

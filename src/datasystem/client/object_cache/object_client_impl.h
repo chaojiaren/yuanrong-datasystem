@@ -646,6 +646,7 @@ public:
      *         K_RUNTIME_ERROR: Can not get objectKey size from worker.
      */
     Status QuerySize(const std::vector<std::string> &objectKeys, std::vector<uint64_t> &outSizes);
+    Status QuerySize(const std::vector<std::string> &objectKeys, std::vector<uint64_t> &outSizes, bool requireComplete);
 
     /**
      * @brief Check whether the keys exist in the data system.

@@ -1286,3 +1286,8 @@ vector+set per failover call.
 - `PublishReqPb.want_created` asks the worker to report whether this publish created metadata; the master returns `created` only for an NX create (`CreateMeta`), the worker validates the new SHM object before returning it, and retries clear any stale created receipt.
 - `SetImmutableBatchConfirmed` takes read-only buffers and returns `(created, installed)` per key; commit-and-bind grant installation is a later native-read slice, so `installed` is always `false` here.
 - Regression: `tests/python/test_immutable_writes.py` and `tests/python/test_kv_cache_client.py::TestKVClientMethods::test_immutable_nx_confirmed`.
+## Complete directory metadata queries
+
+- `KVClient.query_object_sizes` uses `QuerySize(..., requireComplete=true)` so failed or incomplete metadata replies fail instead of returning zero sizes; absent keys retain a 0 size, and worker `QuerySize` skips requester location registration.
+- `KVClient.get_object_locations` maps `GetObjMetaInfo` results to ordered `(size, worker_locations)` pairs under the client tenant.
+- Regression: `tests/python/test_kv_cache_client.py::TestKVClientMethods::test_query_object_sizes_and_locations`.
