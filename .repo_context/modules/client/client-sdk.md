@@ -1279,3 +1279,8 @@ vector+set per failover call.
   `tests/st/client/kv_cache/fast_isolation_guard_test.cpp`
   `FastIsolationGuardTest.LEVEL1_FailoverTrafficSpreadsToSurvivors` (manual external-cluster run against a
   coordinator-mode cluster; the bazel sandbox cannot launch ExternalCluster tests).
+
+## Native row planning primitives
+
+- `common/object_cache/native_row_plan.h` selects dense row destinations, validates layouts/slices/bounds and emits compact parent-grouped interval plans; `native_row_index.h` maintains per-domain extent grants, row tables and lookup reads with explicit release/retire checks.
+- Regression: `tests/ut/worker/object_cache/native_row_plan_test.cpp` (`NativeRows.*`, `NativeRowIndex.*`; URMA rail scheduling test excluded from this slice).
