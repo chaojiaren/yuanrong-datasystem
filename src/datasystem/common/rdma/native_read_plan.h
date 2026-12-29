@@ -1,0 +1,435 @@
+/**
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef DATASYSTEM_COMMON_RDMA_NATIVE_READ_PLAN_H
+#define DATASYSTEM_COMMON_RDMA_NATIVE_READ_PLAN_H
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "datasystem/common/rdma/native_read_events.h"
+#include "datasystem/common/rdma/native_read_trace.h"
+#include "datasystem/common/rdma/packed_rails.h"
+
+namespace datasystem {
+class UrmaConnection;
+class Event;
+
+struct NativeReadStats {
+    uint64_t posts = 0;
+    uint64_t wrs = 0;
+    uint64_t completed = 0;
+    uint64_t bytes = 0;
+    uint64_t rails = 0;
+    uint64_t completionGroups = 0;
+    uint64_t creditStalls = 0;
+    uint64_t autoBatches = 0;
+    uint64_t autoPipelined = 0;
+    uint64_t autoStriped = 0;
+    uint64_t selectedDepth = 0;
+    uint64_t peakChains = 0;
+    uint32_t pipelineCap = 0;
+    uint32_t chainLimit = 0;
+    uint64_t activeReads = 0;
+    uint64_t dstSges = 0;
+    uint64_t postNs = 0;
+    uint64_t waitNs = 0;
+    bool drained = true;
+    std::shared_ptr<urma_read::BatchTrace> trace;
+    std::array<uint64_t, MAX_PACKED_RAILS> railBytes{};
+};
+
+namespace urma_read {
+constexpr size_t CHAIN = 32;
+constexpr size_t MAX_PIPELINE = 4;
+constexpr size_t MAX_DST_SGE = 6;
+static_assert(CHAIN <= 32, "completion mask has 32 slots");
+constexpr size_t MAX_WR = 65536;
+constexpr uint64_t STRIPE_THRESHOLD = 16384;
+
+class RailCursor {
+public:
+    size_t Next(size_t rails)
+    {
+        return rails > 1 ? next_.fetch_add(1, std::memory_order_relaxed) % rails : 0;
+    }
+
+private:
+    alignas(64) std::atomic<uint32_t> next_{ 0 };
+};
+
+// Process demand is only a scheduling hint. Transport admission still belongs to each Jetty.
+class ReadPressure {
+public:
+    explicit ReadPressure(bool adaptive) : active_(adaptive ? calls_.fetch_add(1, std::memory_order_relaxed) + 1 : 0)
+    {
+    }
+
+    ~ReadPressure()
+    {
+        if (active_) {
+            calls_.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+
+    ReadPressure(const ReadPressure &) = delete;
+    ReadPressure &operator=(const ReadPressure &) = delete;
+    size_t Active() const { return active_; }
+
+private:
+    alignas(64) inline static std::atomic<uint32_t> calls_{ 0 };
+    const size_t active_;
+};
+
+struct Endpoint {
+    std::string address;
+    std::string instanceId;
+    uint64_t localBase;
+    uint64_t localSize;
+    size_t dstSgeLimit = 1;
+    bool groupWait = true;
+    bool requireRegistered = false;
+    bool trace = false;
+};
+
+struct Piece {
+    uint64_t segment;
+    uint64_t source;
+    uint64_t destination;
+    uint32_t size;
+    uint32_t scaleDelta = 0;
+};
+
+// Completion and error bits share one atomic word. Repeated CQEs cannot satisfy a missing slot.
+template <class Signal>
+class CompletionGroup {
+public:
+    explicit CompletionGroup(size_t count, std::string address = {}, std::string instance = {})
+        : mask_((uint64_t{ 1 } << count) - 1), signal_(0), address_(std::move(address)), instance_(std::move(instance))
+    {
+    }
+
+    const std::string &Address() const { return address_; }
+    const std::string &Instance() const { return instance_; }
+
+    void Complete(size_t index, bool failed)
+    {
+        const uint64_t bit = uint64_t{ 1 } << index;
+        const auto before = bits_.fetch_or(bit | (failed ? bit << CHAIN : 0), std::memory_order_acq_rel);
+        if (!(before & bit) && ((before | bit) & mask_) == mask_) {
+            signal_.NotifyAll();
+        }
+    }
+
+    bool Success(size_t count, int64_t timeoutMs)
+    {
+        if (timeoutMs < 0 || (uint64_t{ 1 } << count) - 1 != mask_) {
+            return false;
+        }
+        if ((bits_.load(std::memory_order_acquire) & mask_) != mask_
+            && signal_.WaitFor(std::chrono::milliseconds(timeoutMs)).IsError()) {
+            return false;
+        }
+        return bits_.load(std::memory_order_acquire) == mask_;
+    }
+
+private:
+    const uint64_t mask_;
+    std::atomic<uint64_t> bits_{ 0 };
+    Signal signal_;
+    const std::string address_;
+    const std::string instance_;
+};
+
+struct Submitted {
+    bool directEvents = false;
+    std::shared_ptr<ChainTrace> trace;
+    size_t blockedCredits = 0;
+    bool canDrain = false;
+    std::shared_ptr<UrmaConnection> owner;
+    std::shared_ptr<CompletionGroup<Event>> group;
+    std::array<uint64_t, CHAIN> keys;
+    size_t count = 0;
+    size_t dstSges = 0;
+    uint64_t bytes = 0;
+};
+
+// The UDMA READ SQE encodes src[0] and an array of local destinations.
+inline size_t ScatterCount(const Piece *pieces, size_t remaining, size_t maxSge, uint64_t maxBytes)
+{
+    const size_t limit = std::min({ remaining, maxSge, MAX_DST_SGE });
+    uint64_t bytes = pieces[0].size;
+    size_t n = 1;
+    while (n < limit && pieces[n].segment == pieces[0].segment
+           && pieces[n].source == pieces[0].source + bytes && bytes + pieces[n].size <= maxBytes) {
+        bytes += pieces[n++].size;
+    }
+    return n;
+}
+
+struct Plan {
+    std::array<std::vector<Piece>, MAX_PACKED_RAILS> rails;
+    size_t longest = 0;
+    bool multipleSegments = false;
+    size_t activeReads = 0;
+    size_t ports = 1;
+    size_t fanout = 1;
+
+    size_t SelectDepth(size_t chain, size_t ceiling, size_t firstWaveWr) const
+    {
+        const auto sharing = (activeReads * fanout + ports - 1) / ports;
+        const auto chains = (longest + chain - 1) / chain;
+        const auto fairShare = chain * ceiling / std::max<size_t>(1, sharing * firstWaveWr);
+        return std::max<size_t>(1, std::min({ ceiling, chains, fairShare }));
+    }
+
+    bool Add(size_t rail, uint64_t segment, uint64_t source, uint64_t destination, uint64_t bytes, uint32_t limit)
+    {
+        if (rail >= rails.size() || !bytes || !limit || source < segment || bytes > UINT64_MAX - source
+            || bytes > UINT64_MAX - destination) {
+            return false;
+        }
+        auto &list = rails[rail];
+        while (bytes) {
+            auto *last = list.empty() ? nullptr : &list.back();
+            const bool merge = last && last->segment == segment && last->source + last->size == source
+                               && last->destination + last->size == destination && last->size < limit;
+            const auto cap = merge ? limit - last->size : limit;
+            auto n = static_cast<uint32_t>(std::min<uint64_t>(bytes, cap));
+            if (merge) {
+                last->size += n;
+            } else {
+                if (list.size() == MAX_WR) {
+                    return false;
+                }
+                list.push_back({ segment, source, destination, n });
+            }
+            bytes -= n;
+            source += n;
+            destination += n;
+        }
+        longest = std::max(longest, list.size());
+        return true;
+    }
+};
+
+// Bindings stay pinned until drain. Each reference identifies one parent in the ordered plan.
+template <class Span>
+bool BuildC4Planes(const std::vector<Span> &spans, uint64_t destination, uint32_t limit, size_t start,
+                   uint64_t stripe, Plan &plan)
+{
+    if (limit < 584 || spans.size() > MAX_WR) {
+        return false;
+    }
+    for (size_t begin = 0; begin < spans.size();) {
+        size_t end = begin + 1;
+        while (end < spans.size() && &spans[begin].remote == &spans[end].remote) {
+            ++end;
+        }
+        const auto base = destination + begin * 584;
+        for (size_t i = begin; i < end; ++i) {
+            const auto &span = spans[i];
+            const auto segment = span.remote.seg_va();
+            const auto source = segment + span.remote.seg_data_offset() + span.offset;
+            if (span.length != 584 || span.offset % 584 || source > UINT64_MAX - 584) {
+                return false;
+            }
+            const auto value = base + (i - begin) * 576;
+            const auto scale = base + (end - begin) * 576 + (i - begin) * 8;
+            auto &rail = plan.rails[(start + i * 584 / stripe) % plan.ports];
+            rail.push_back({ segment, source, value, 584, static_cast<uint32_t>(scale - value) });
+            plan.longest = std::max(plan.longest, rail.size());
+        }
+        begin = end;
+    }
+    return true;
+}
+
+template <class Span>
+bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capacity, uint32_t limit,
+           size_t count, size_t start, Plan &plan, uint64_t threshold = STRIPE_THRESHOLD, size_t activeReads = 0,
+           bool c4Planes = false)
+{
+    if (spans.empty() || plan.longest || !count || count > MAX_PACKED_RAILS
+        || !destination || capacity > UINT64_MAX - destination || !limit || spans.front().instanceId.empty()) {
+        return false;
+    }
+    const auto &peer = spans.front().remote.request_address();
+    uint64_t total = 0;
+    for (const auto &span : spans) {
+        const auto &remote = span.remote;
+        if (!span.length || span.length > capacity - total || span.instanceId != spans.front().instanceId
+            || !remote.seg_va() || !remote.client_id().empty() || remote.request_address().host() != peer.host()
+            || remote.request_address().port() != peer.port() || remote.seg_data_offset() > UINT64_MAX - remote.seg_va()
+            || span.offset > UINT64_MAX - remote.seg_va() - remote.seg_data_offset()) {
+            return false;
+        }
+        plan.multipleSegments |= remote.seg_va() != spans.front().remote.seg_va();
+        total += span.length;
+    }
+    size_t active = total < threshold ? 1 : count;
+    // Near the plan size limit retain the fixed partition so AUTO cannot exhaust a rail's piece capacity.
+    const bool balance = activeReads && active > 1 && spans.size() < MAX_WR / 2 && total / limit < MAX_WR / 2;
+    if (balance && threshold) {
+        active = std::min<uint64_t>(active, total / std::max<uint64_t>(1, threshold / 2));
+    }
+    const auto stripe = total / active + (total % active != 0);
+    plan.activeReads = activeReads;
+    plan.ports = count;
+    plan.fanout = active;
+    for (size_t i = 0; i < active; ++i) {
+        plan.rails[(start + i) % count].reserve(std::min(MAX_WR, spans.size() / active + 1));
+    }
+    if (c4Planes) {
+        return total == capacity && BuildC4Planes(spans, destination, limit, start, stripe, plan);
+    }
+    uint64_t current = 0;
+    for (const auto &span : spans) {
+        uint64_t left = span.length;
+        auto base = span.remote.seg_va();
+        auto src = base + span.remote.seg_data_offset() + span.offset;
+        while (left) {
+            size_t rail = (start + current / stripe) % count;
+            auto bytes = std::min(left, stripe - current % stripe);
+            // Keep a short row intact when ending at its boundary changes the stripe by at most 1/8.
+            if (balance && left - bytes <= stripe / 8) {
+                bytes = left;
+            }
+            if (!plan.Add(rail, base, src, destination + current, bytes, limit)) {
+                return false;
+            }
+            current += bytes;
+            src += bytes;
+            left -= bytes;
+        }
+    }
+    return true;
+}
+
+template <typename Wr>
+size_t Accepted(const Wr *first, size_t count, const Wr *bad, bool success)
+{
+    if (!success && bad != nullptr) {
+        for (size_t i = 0; i < count; ++i) {
+            if (first + i == bad) {
+                return i;
+            }
+        }
+    }
+    return count;
+}
+
+// Keep at most depth chains per rail. A failed post can still own a prefix of its chain.
+template <typename Result, typename Post, typename Wait>
+Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, size_t chain = CHAIN,
+               size_t depth = 1, bool refill = true)
+{
+    Result result;
+    chain = std::clamp(chain, size_t{ 1 }, CHAIN);
+    depth = std::clamp(depth, size_t{ 1 }, MAX_PIPELINE);
+    const auto ceiling = depth;
+    stats.pipelineCap = static_cast<uint32_t>(ceiling);
+    stats.chainLimit = static_cast<uint32_t>(chain);
+    stats.activeReads = plan.activeReads;
+    stats.autoBatches = plan.activeReads != 0;
+    size_t firstWaveWr = 0;
+    struct Flight {
+        size_t rail;
+        Submitted work;
+    };
+    std::array<Flight, MAX_PACKED_RAILS * MAX_PIPELINE> pending;
+    std::array<size_t, MAX_PACKED_RAILS> active{};
+    size_t first = 0;
+    size_t size = 0;
+    auto drain = [&] {
+        auto &item = pending[first];
+        auto rc = wait(item.rail, item.work, stats.completed);
+        if (result.IsOk() && rc.IsError()) {
+            result = rc;
+        }
+        --active[item.rail];
+        --size;
+        first = (first + 1) % pending.size();
+    };
+    stats.drained = false;
+    for (size_t pos = 0; pos < plan.longest && result.IsOk(); pos += chain) {
+        if ((!refill || depth == 1) && pos % (chain * depth) == 0) {
+            while (size) {
+                drain();
+            }
+        }
+        for (size_t rail = 0; rail < plan.rails.size() && result.IsOk(); ++rail) {
+            const auto &list = plan.rails[rail];
+            if (pos >= list.size()) {
+                continue;
+            }
+            while (active[rail] >= depth && result.IsOk()) {
+                drain();
+            }
+            while (result.IsOk()) {
+                auto &item = pending[(first + size) % pending.size()];
+                item.rail = rail;
+                auto &out = item.work;
+                out = Submitted{};
+                out.canDrain = size != 0;
+                auto rc = post(rail, list.data() + pos, std::min(chain, list.size() - pos), out);
+                if (out.blockedCredits && !out.count) {
+                    ++stats.creditStalls;
+                    if (size) {
+                        drain();
+                    }
+                    continue;
+                }
+                result = rc;
+                if (out.count) {
+                    ++active[rail];
+                    ++size;
+                    stats.peakChains = std::max<uint64_t>(stats.peakChains, size);
+                    if (pos == 0) {
+                        firstWaveWr = std::max(firstWaveWr, out.count);
+                    }
+                    stats.rails += pos == 0;
+                    stats.wrs += out.count;
+                    stats.completionGroups += static_cast<bool>(out.group);
+                    stats.dstSges += out.dstSges;
+                    stats.railBytes[rail] += out.bytes;
+                    stats.bytes += out.bytes;
+                }
+                break;
+            }
+        }
+        // The first actual post already paid for source ordering and scatter packing.
+        if (pos == 0 && plan.activeReads) {
+            depth = result.IsOk() ? plan.SelectDepth(chain, ceiling, firstWaveWr) : 1;
+        }
+    }
+    stats.selectedDepth = depth;
+    stats.autoPipelined = plan.activeReads && depth > 1;
+    stats.autoStriped = plan.activeReads && stats.rails > 1;
+    while (size) {
+        drain();
+    }
+    stats.drained = stats.completed == stats.wrs;
+    return result;
+}
+}  // namespace urma_read
+}  // namespace datasystem
+#endif

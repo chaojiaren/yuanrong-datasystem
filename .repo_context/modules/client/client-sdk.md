@@ -1279,3 +1279,8 @@ vector+set per failover call.
   `tests/st/client/kv_cache/fast_isolation_guard_test.cpp`
   `FastIsolationGuardTest.LEVEL1_FailoverTrafficSpreadsToSurvivors` (manual external-cluster run against a
   coordinator-mode cluster; the bazel sandbox cannot launch ExternalCluster tests).
+
+## Native read plan scheduling primitives
+
+- `common/rdma/native_read_plan.h` builds rail-striped URMA READ plans from spans, tracks completion groups/pipeline waves and bounded statistics; `native_read_events.h`, `native_read_trace.h` and `packed_rails.h` provide event blocks, schedule tracing and packed device parsing/validation helpers.
+- Regression: `tests/ut/common/rdma/native_read_plan_test.cpp` (`NativeReadPlan.*`).
