@@ -539,6 +539,37 @@ class TestKVClientMethods(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"The objectKeys size exceed 100000"):
             client.exist(keys_exceed)
 
+    def test_read_intervals_exact(self):
+        """
+        Features: Exact byte ranges are returned in input order with repeated keys split across rounds.
+        """
+        Context.set_trace_id("test_read_intervals_exact")
+        client = KVClient(self.host, self.port)
+        client.init()
+        self.assertTrue(client.supports_read_intervals())
+
+        key = self.random_str()
+        key2 = self.random_str()
+        missing = self.random_str()
+        data = b"0123456789abcdef"
+        try:
+            client.set(key, data)
+            client.set(key2, b"xyz")
+            parts = client.read_intervals([(key, 2, 4), (key, 8, 4)])
+            self.assertEqual([bytes(part.immutable_data()) for part in parts], [data[2:6], data[8:12]])
+            self.assertEqual(parts.native_calls, 2)
+
+            parts = client.read_intervals([(key2, 0, 2), (key, 4, 3)])
+            self.assertEqual([bytes(part.immutable_data()) for part in parts], [b"xy", data[4:7]])
+            self.assertEqual(parts.native_calls, 1)
+
+            with self.assertRaises(RuntimeError):
+                client.read_intervals([(missing, 0, 1)])
+        finally:
+            for item in (key, key2):
+                if client.exist([item]) == [True]:
+                    client.delete([item])
+
     def test_expire(self):
         """
         Feature: Set expiration time for keys.

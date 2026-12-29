@@ -1279,3 +1279,9 @@ vector+set per failover call.
   `tests/st/client/kv_cache/fast_isolation_guard_test.cpp`
   `FastIsolationGuardTest.LEVEL1_FailoverTrafficSpreadsToSurvivors` (manual external-cluster run against a
   coordinator-mode cluster; the bazel sandbox cannot launch ExternalCluster tests).
+
+## Exact interval reads over the local Get route
+
+- `KVClient.read_intervals` accepts `(key, offset, size)` ranges and returns `ReadOnlyBuffer` entries in input order. Repeated keys are split into independent rounds so each native `ReadIntervals` call carries one range per unique key.
+- `ObjectClientImpl::Read` reuses the existing local-worker Get path with `ReadRangeParam` offsets; `GetFromLocalWorker` now forwards `readParams`. Truncated ranges, missing keys and partial native results fail the whole call.
+- Regression: `tests/python/test_interval_reads.py` and `tests/python/test_kv_cache_client.py::TestKVClientMethods::test_read_intervals_exact`.

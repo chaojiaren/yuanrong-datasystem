@@ -3292,6 +3292,38 @@ Status ObjectClientImpl::CopyGetBufferToString(const std::string &objectKey, int
     return copy();
 }
 
+Status ObjectClientImpl::Read(const std::vector<ReadRangeParam> &readParams,
+                              std::vector<Optional<Buffer>> &buffers)
+{
+    PerfPoint perfPoint(PerfKey::CLIENT_GET_OBJECT);
+    AccessTransportTracker::Reset();
+    RETURN_IF_NOT_OK(IsClientReady());
+    CHECK_FAIL_RETURN_STATUS(enableLocalCache_, K_NOT_SUPPORTED, "Interval reads require a local worker route");
+    CHECK_FAIL_RETURN_STATUS(!readParams.empty() && Validator::IsBatchSizeUnderLimit(readParams.size()), K_INVALID,
+                             "Invalid interval batch size");
+    std::vector<std::string> keys;
+    keys.reserve(readParams.size());
+    for (const auto &param : readParams) {
+        keys.emplace_back(param.key);
+    }
+    RETURN_IF_NOT_OK(CheckValidObjectKeyVector(keys));
+    RETURN_IF_NOT_OK(CheckLocalUbNodeAdmission());
+    ApiDeadlineGuard deadlineGuard(requestTimeoutMs_);
+    std::vector<std::shared_ptr<Buffer>> objectBuffers(keys.size());
+    RETURN_IF_NOT_OK(GetFromLocalWorker(keys, 0, objectBuffers, true, requestTimeoutMs_, readParams));
+    buffers.clear();
+    buffers.reserve(keys.size());
+    for (auto &objectBuffer : objectBuffers) {
+        if (objectBuffer == nullptr) {
+            buffers.emplace_back();
+        } else {
+            buffers.emplace_back(std::move(*objectBuffer));
+        }
+    }
+    perfPoint.Record();
+    return Status::OK();
+}
+
 Status ObjectClientImpl::Get(const std::vector<std::string> &objectKeys, int64_t subTimeoutMs,
                              std::vector<Optional<Buffer>> &buffers, bool queryL2Cache,
                              int32_t requestTimeoutMs)
@@ -5557,7 +5589,8 @@ Status ObjectClientImpl::GetWithLocalPreference(const std::vector<std::string> &
 
 Status ObjectClientImpl::GetFromLocalWorker(const std::vector<std::string> &objectKeys, int64_t subTimeoutMs,
                                             std::vector<std::shared_ptr<Buffer>> &buffers, bool queryL2Cache,
-                                            int32_t requestTimeoutMs)
+                                            int32_t requestTimeoutMs,
+                                            const std::vector<ReadRangeParam> &readParams)
 {
     client::DeadlineRetry retry;
     int64_t backoffMs = 1;
@@ -5570,7 +5603,7 @@ Status ObjectClientImpl::GetFromLocalWorker(const std::vector<std::string> &obje
         RETURN_IF_NOT_OK(GetAvailableWorkerApi(workerApi, raii));
         GetParam getParam{ .objectKeys = objectKeys,
                            .subTimeoutMs = subTimeoutMs,
-                           .readParams = {},
+                           .readParams = readParams,
                            .queryL2Cache = queryL2Cache,
                            .requestTimeoutMs = requestTimeoutMs };
         Status ingressRpcStatus;
