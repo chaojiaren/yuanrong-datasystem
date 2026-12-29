@@ -177,19 +177,23 @@ install_file_pattern(
 # DT_NEEDED dependencies. All must be shipped alongside libdatasystem.so.
 ############################################################
 if (BUILD_WITH_URMA)
-    set(URMA_LIB_PATTERNS
-            "${URMA_LIB_LOCATION}/libtpsa.so*"
-            "${URMA_LIB_LOCATION}/libummu.so*"
-            "${URMA_LIB_LOCATION}/liburma.so*"
-            "${URMA_LIB_LOCATION}/liburma_common.so*"
-            "${URMA_LIB_LOCATION}/liburma_ubagg.so*"
-            "${URMA_LIB_LOCATION}/liburma-udma.so*")
-    install_file_pattern(
-            PATH_PATTERN ${URMA_LIB_PATTERNS}
-            DEST_DIR ${DATASYSTEM_SDK_USER_LIBPATH})
-    install_file_pattern(
-            PATH_PATTERN ${URMA_LIB_PATTERNS}
-            DEST_DIR ${DATASYSTEM_SDK_USER_NEW_LIBPATH})
+    set(URMA_LIB_FILES)
+    foreach(_urma_name libtpsa.so libummu.so liburma.so liburma_common.so liburma_ubagg.so liburma-udma.so)
+        file(GLOB _urma_files "${URMA_LIB_LOCATION}/${_urma_name}*")
+        if (NOT _urma_files)
+            if (_urma_name STREQUAL "liburma.so")
+                set(_urma_files "${URMA_LIBRARY}")
+            elseif (_urma_name STREQUAL "liburma_ubagg.so")
+                set(_urma_files "${URMA_UBAGG_LIBRARY}")
+            elseif (_urma_name STREQUAL "liburma-udma.so")
+                set(_urma_files "${URMA_UDMA_LIBRARY}")
+            endif()
+        endif()
+        list(APPEND URMA_LIB_FILES ${_urma_files})
+    endforeach()
+    list(REMOVE_DUPLICATES URMA_LIB_FILES)
+    install(FILES ${URMA_LIB_FILES} DESTINATION ${DATASYSTEM_SDK_USER_LIBPATH})
+    install(FILES ${URMA_LIB_FILES} DESTINATION ${DATASYSTEM_SDK_USER_NEW_LIBPATH})
 endif()
 
 ############################################################
@@ -226,13 +230,7 @@ if (BUILD_PYTHON_API)
     )
 
     if (BUILD_WITH_URMA)
-        list(APPEND PYTHON_LIB_PATTERNS
-                "${URMA_LIB_LOCATION}/libtpsa.so*"
-                "${URMA_LIB_LOCATION}/libummu.so*"
-                "${URMA_LIB_LOCATION}/liburma.so*"
-                "${URMA_LIB_LOCATION}/liburma_common.so*"
-                "${URMA_LIB_LOCATION}/liburma_ubagg.so*"
-                "${URMA_LIB_LOCATION}/liburma-udma.so*")
+        list(APPEND PYTHON_LIB_PATTERNS ${URMA_LIB_FILES})
     endif()
 
     package_python(yr/datasystem
