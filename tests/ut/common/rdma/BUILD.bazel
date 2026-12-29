@@ -5,6 +5,12 @@ load("//bazel:build_defs.bzl", "ds_cc_test")
 package(default_visibility = ["//visibility:public"])
 
 ds_cc_test(
+    name = "native_read_plan_test",
+    srcs = ["native_read_plan_test.cpp"],
+    deps = ["//src/datasystem/common/rdma:packed_rails"],
+)
+
+ds_cc_test(
     name = "urma_log_test",
     srcs = ["urma_log_test.cpp"],
     defines = ["USE_URMA", "USE_URMA_MOCK"],

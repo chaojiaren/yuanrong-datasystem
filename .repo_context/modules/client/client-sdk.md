@@ -1306,3 +1306,7 @@ vector+set per failover call.
 
 - `common/object_cache/native_row_plan.h` selects dense row destinations, validates layouts/slices/bounds and emits compact parent-grouped interval plans; `native_row_index.h` maintains per-domain extent grants, row tables and lookup reads with explicit release/retire checks.
 - Regression: `tests/ut/worker/object_cache/native_row_plan_test.cpp` (`NativeRows.*`, `NativeRowIndex.*`; URMA rail scheduling test excluded from this slice).
+## Native read plan scheduling primitives
+
+- `common/rdma/native_read_plan.h` builds rail-striped URMA READ plans from spans, tracks completion groups/pipeline waves and bounded statistics; `native_read_events.h`, `native_read_trace.h` and `packed_rails.h` provide event blocks, schedule tracing and packed device parsing/validation helpers.
+- Regression: `tests/ut/common/rdma/native_read_plan_test.cpp` (`NativeReadPlan.*`).

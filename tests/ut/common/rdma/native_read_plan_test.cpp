@@ -1,0 +1,794 @@
+/**
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <gtest/gtest.h>
+#include <future>
+#include <thread>
+#include "datasystem/common/rdma/native_read_plan.h"
+
+namespace datasystem::urma_read {
+namespace {
+struct Address {
+    std::string hostname = "worker";
+    std::string host() const { return hostname; }
+    int port() const { return 1234; }
+};
+
+struct Remote {
+    uint64_t base = 1000;
+    uint64_t data = 32;
+    Address peer;
+    uint64_t seg_va() const { return base; }
+    uint64_t seg_data_offset() const { return data; }
+    const Address &request_address() const { return peer; }
+    std::string client_id() const { return {}; }
+};
+
+struct Span {
+    Remote remote;
+    uint64_t offset;
+    uint64_t length;
+    std::string instanceId = "epoch";
+};
+
+struct Result {
+    bool ok = true;
+    bool IsOk() const { return ok; }
+    bool IsError() const { return !ok; }
+};
+
+NativeReadStats RunReadPlan(const Plan &plan, size_t ceiling = MAX_PIPELINE, size_t sge = 1)
+{
+    NativeReadStats stats;
+    size_t pending = 0;
+    size_t peak = 0;
+    auto post = [&](size_t, const Piece *list, size_t n, Submitted &out) {
+        ++stats.posts;
+        peak = std::max(peak, ++pending);
+        for (size_t i = 0; i < n;) {
+            i += ScatterCount(list + i, n - i, sge, UINT32_MAX);
+            ++out.count;
+        }
+        out.dstSges = n;
+        for (size_t i = 0; i < n; ++i) {
+            out.bytes += list[i].size;
+        }
+        return Result{};
+    };
+    auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+        EXPECT_GT(pending, 0u);
+        --pending;
+        completed += out.count;
+        return Result{};
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, CHAIN, ceiling).IsOk());
+    EXPECT_EQ(pending, 0u);
+    EXPECT_EQ(stats.peakChains, peak);
+    EXPECT_TRUE(stats.drained);
+    return stats;
+}
+
+TEST(NativeReadPlan, AutoUsesCompactedMissCountAndActualPayload)
+{
+    for (size_t chains = 1; chains <= MAX_PIPELINE; ++chains) {
+        std::vector<Span> spans;
+        for (size_t i = 0; i < chains * CHAIN; ++i) {
+            spans.push_back({ {}, i * 3, 1 });
+            spans.push_back({ {}, i * 3 + 1, 1 });
+        }
+        Plan plan;
+        ASSERT_TRUE(Build(spans, 5000, 1 << 20, UINT32_MAX, 4, 3, plan, STRIPE_THRESHOLD, 1));
+        ASSERT_EQ(plan.rails[3].size(), chains * CHAIN);
+        auto stats = RunReadPlan(plan);
+        EXPECT_EQ(stats.autoBatches, 1u);
+        EXPECT_EQ(stats.autoPipelined, chains > 1);
+        EXPECT_EQ(stats.autoStriped, 0u);
+        EXPECT_EQ(stats.selectedDepth, chains);
+        EXPECT_EQ(stats.peakChains, chains);
+        EXPECT_EQ(stats.posts, chains);
+        EXPECT_EQ(stats.bytes, spans.size());
+        EXPECT_EQ(stats.wrs, chains * CHAIN);
+        EXPECT_EQ(RunReadPlan(plan, 1).peakChains, 1u);
+    }
+}
+
+TEST(NativeReadPlan, AutoKeepsShortRowsWholeAcrossRotatingRails)
+{
+    std::vector<Span> spans;
+    for (size_t i = 0; i < 33; ++i) {
+        spans.push_back({ {}, i * 1024, 576 });
+    }
+    Plan plan;
+    ASSERT_TRUE(Build(spans, 5000, 33 * 576, UINT32_MAX, 4, 3, plan, STRIPE_THRESHOLD, 1));
+    ASSERT_EQ(plan.rails[3].size(), 17u);
+    ASSERT_EQ(plan.rails[0].size(), 16u);
+    for (const auto &rail : plan.rails) {
+        for (const auto &piece : rail) {
+            ASSERT_EQ(piece.size, 576u);
+            EXPECT_EQ(piece.source, 1032 + (piece.destination - 5000) / 576 * 1024);
+        }
+    }
+    auto stats = RunReadPlan(plan);
+    EXPECT_EQ(stats.autoStriped, 1u);
+    EXPECT_EQ(stats.selectedDepth, 1u);
+    EXPECT_EQ(stats.peakChains, 2u);
+    EXPECT_EQ(stats.wrs, 33u);
+    EXPECT_EQ(stats.bytes, 33 * 576u);
+    Plan fixed;
+    ASSERT_TRUE(Build(spans, 5000, 33 * 576, UINT32_MAX, 4, 3, fixed));
+    auto baseline = RunReadPlan(fixed);
+    EXPECT_EQ(baseline.autoBatches, 0u);
+    EXPECT_EQ(baseline.rails, 4u);
+    EXPECT_EQ(baseline.wrs, 36u);
+    EXPECT_EQ(baseline.bytes, stats.bytes);
+}
+
+TEST(NativeReadPlan, AutoPartitionsIrregularRangesWithoutReadingGapsOrOverwriting)
+{
+    std::vector<Span> spans;
+    std::vector<uint64_t> source;
+    for (size_t i = 0; i < 97; ++i) {
+        size_t bytes = 1 + (i * 37) % 53;
+        size_t offset = ((i * 11) % 97) * 73;
+        spans.push_back({ {}, offset, bytes });
+        for (size_t j = 0; j < bytes; ++j) {
+            source.push_back(1032 + offset + j);
+        }
+    }
+    for (size_t ports = 1; ports <= MAX_PACKED_RAILS; ++ports) {
+        for (uint64_t threshold : { 0, 1, 1024, 2048, 4096 }) {
+            Plan plan;
+            ASSERT_TRUE(Build(spans, 9000, source.size(), 31, ports, ports - 1, plan, threshold, 2));
+            std::vector<uint64_t> actual(source.size());
+            for (const auto &rail : plan.rails) {
+                for (const auto &piece : rail) {
+                    ASSERT_LE(piece.size, 31u);
+                    for (size_t j = 0; j < piece.size; ++j) {
+                        auto &item = actual.at(piece.destination - 9000 + j);
+                        ASSERT_EQ(item, 0u);
+                        item = piece.source + j;
+                    }
+                }
+            }
+            EXPECT_EQ(actual, source);
+        }
+    }
+}
+
+TEST(NativeReadPlan, AutoStopsAndDrainsAfterPartialFirstPost)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 900, 256, 1));
+    plan.activeReads = 1;
+    NativeReadStats stats;
+    auto post = [&](size_t, const Piece *, size_t, Submitted &out) {
+        ++stats.posts;
+        out.count = 3;
+        return Result{ false };
+    };
+    auto wait = [](size_t, const Submitted &out, uint64_t &completed) {
+        completed += out.count;
+        return Result{};
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, CHAIN, MAX_PIPELINE).IsError());
+    EXPECT_EQ(stats.posts, 1u);
+    EXPECT_EQ(stats.autoPipelined, 0u);
+    EXPECT_EQ(stats.completed, 3u);
+    EXPECT_TRUE(stats.drained);
+}
+
+TEST(NativeReadPlan, AutoSharesOutstandingWrBudgetAfterScatterAndReleasesDemand)
+{
+    ReadPressure disabled(false);
+    EXPECT_EQ(disabled.Active(), 0u);
+    {
+        ReadPressure first(true);
+        EXPECT_EQ(first.Active(), 1u);
+        auto second = std::async(std::launch::async, [] { return ReadPressure(true).Active(); });
+        EXPECT_EQ(second.get(), 2u);
+    }
+    EXPECT_EQ(ReadPressure(true).Active(), 1u);
+    Plan plan;
+    for (size_t i = 0; i < CHAIN * MAX_PIPELINE; ++i) {
+        ASSERT_TRUE(plan.Add(0, 100, 100 + i, 500 + 2 * i, 1, UINT32_MAX));
+    }
+    plan.activeReads = 2;
+    auto single = RunReadPlan(plan);
+    EXPECT_EQ(single.selectedDepth, 2u);
+    EXPECT_EQ(single.peakChains, 2u);
+    auto packed = RunReadPlan(plan, MAX_PIPELINE, 2);
+    EXPECT_EQ(packed.selectedDepth, MAX_PIPELINE);
+    EXPECT_EQ(packed.peakChains, MAX_PIPELINE);
+    EXPECT_EQ(packed.wrs * 2, single.wrs);
+    EXPECT_EQ(packed.bytes, single.bytes);
+    plan.activeReads = 16;
+    EXPECT_EQ(RunReadPlan(plan).selectedDepth, 1u);
+}
+
+TEST(NativeReadPlan, CompactAndFoldButNeverBridgeGaps)
+{
+    std::vector<Span> spans{ { {}, 100, 8 }, { {}, 108, 16 }, { {}, 125, 7 }, { {}, 128, 3 } };
+    Plan plan;
+    ASSERT_TRUE(Build(spans, 9000, 34, 16, 2, 1, plan));
+    EXPECT_TRUE(plan.rails[0].empty());
+    const auto &pieces = plan.rails[1];
+    ASSERT_EQ(pieces.size(), 4u);
+    EXPECT_EQ(pieces[0].source, 1132u);
+    EXPECT_EQ(pieces[0].size, 16u);
+    EXPECT_EQ(pieces[1].source, 1148u);
+    EXPECT_EQ(pieces[1].size, 8u);
+    EXPECT_EQ(pieces[2].source, 1157u);
+    EXPECT_EQ(pieces[2].destination, 9024u);
+    EXPECT_EQ(pieces[3].destination, 9031u);
+    EXPECT_EQ(pieces[3].source, 1160u);
+}
+
+TEST(NativeReadPlan, BoundsAndGenerationBeforePosting)
+{
+    std::vector<Span> spans{ { {}, 0, 4 }, { {}, 10, 8 } };
+    Plan plan;
+    EXPECT_FALSE(Build(spans, 8000, 11, 32, 1, 0, plan));
+    EXPECT_FALSE(Build(spans, 8000, 12, 0, 1, 0, plan));
+    EXPECT_FALSE(Build(spans, UINT64_MAX - 11, 12, 32, 1, 0, plan));
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, 0, 0, plan));
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, MAX_PACKED_RAILS + 1, 0, plan));
+    spans[1].instanceId = "older";
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, 1, 0, plan));
+    spans[1].instanceId = "epoch";
+    spans[1].remote.peer.hostname = "someone-else";
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, 1, 0, plan));
+    spans[1].remote.peer.hostname = "worker";
+    spans[0].offset = UINT64_MAX;
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, 1, 0, plan));
+    spans[0].offset = 0;
+    spans[0].remote.data = UINT64_MAX;
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, 1, 0, plan));
+    spans[0].remote.data = UINT64_MAX - spans[0].remote.base - 2;
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, 1, 0, plan));
+}
+
+TEST(NativeReadPlan, TwoRailsOutOfOrderManyChains)
+{
+    Plan plan;
+    constexpr uint64_t total = 2 * STRIPE_THRESHOLD + 1;
+    std::vector<Span> spans{ { {}, 12, total } };
+    ASSERT_TRUE(Build(spans, 2048, total, 256, 2, 0, plan));
+    EXPECT_EQ(plan.rails[1][0].source, 1044u + (total + 1) / 2);
+    EXPECT_EQ(plan.rails[1][0].destination, 2048u + (total + 1) / 2);
+    std::vector<uint8_t> covered(total);
+    NativeReadStats stats;
+    auto post = [&](size_t, const Piece *list, size_t n, Submitted &out) {
+        ++stats.posts;
+        out.count = n;
+        for (size_t j = 0; j < n; ++j) {
+            out.bytes += list[j].size;
+            out.keys[j] = list[j].destination;
+            EXPECT_EQ(list[j].source - 1044, list[j].destination - 2048);
+            for (size_t k = 0; k < list[j].size; ++k) {
+                ++covered.at(list[j].destination - 2048 + k);
+            }
+        }
+        return Result{};
+    };
+    auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+        EXPECT_GE(stats.posts, 2u);
+        for (size_t j = out.count; j > 0; --j) {
+            EXPECT_GE(out.keys[j - 1], 2048u);
+            ++completed;
+        }
+        return Result{};
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait).IsOk());
+    EXPECT_EQ(stats.bytes, total);
+    EXPECT_EQ(stats.wrs, 129u);
+    EXPECT_EQ(stats.completed, stats.wrs);
+    EXPECT_EQ(stats.posts, 5u);
+    EXPECT_EQ(stats.rails, 2u);
+    EXPECT_TRUE(stats.drained);
+    EXPECT_EQ(std::count(covered.begin(), covered.end(), 1), static_cast<int64_t>(total));
+}
+
+TEST(NativeReadPlan, RejectSuffixDrainAllSubmittedAndQuarantineTimeout)
+{
+    Plan plan;
+    for (size_t rail = 0; rail < 2; ++rail) {
+        ASSERT_TRUE(plan.Add(rail, 100, 100, 900 + rail * 100, 80, 1));
+    }
+    for (bool timeout : { false, true }) {
+        NativeReadStats stats;
+        auto post = [&](size_t rail, const Piece *, size_t n, Submitted &out) {
+            ++stats.posts;
+            out.count = rail == 1 ? 2u : n;
+            out.bytes = out.count;
+            return Result{ rail == 0 };
+        };
+        size_t waits = 0;
+        auto wait = [&](size_t rail, const Submitted &out, uint64_t &completed) {
+            ++waits;
+            bool failed = timeout && rail == 0;
+            completed += out.count - size_t(failed);
+            return Result{ !failed };
+        };
+        EXPECT_TRUE(Execute<Result>(plan, stats, post, wait).IsError());
+        EXPECT_EQ(stats.posts, 2u);
+        EXPECT_EQ(waits, 2u);
+        EXPECT_EQ(stats.wrs, CHAIN + 2);
+        EXPECT_EQ(stats.drained, !timeout);
+        EXPECT_EQ(stats.railBytes[1], 2u);
+    }
+}
+
+TEST(NativeReadPlan, SplitSmallBatchAndVaryDoorbellSize)
+{
+    Plan plan;
+    std::vector<Span> spans{ { {}, 0, 100 } };
+    ASSERT_TRUE(Build(spans, 5000, 100, 4, 2, 1, plan, 1));
+    ASSERT_EQ(plan.rails[1].size(), 13u);
+    ASSERT_EQ(plan.rails[0].size(), 13u);
+    EXPECT_EQ(plan.rails[0].front().destination, 5050u);
+    for (size_t depth : { 1, 7, 32 }) {
+        NativeReadStats stats;
+        auto post = [&](size_t, const Piece *list, size_t n, Submitted &out) {
+            ++stats.posts;
+            out.count = n;
+            for (size_t i = 0; i < n; ++i) {
+                out.bytes += list[i].size;
+            }
+            return Result{};
+        };
+        auto wait = [](size_t, const Submitted &out, uint64_t &completed) {
+            completed += out.count;
+            return Result{};
+        };
+        EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, depth).IsOk());
+        EXPECT_EQ(stats.wrs, 26u);
+        EXPECT_EQ(stats.bytes, 100u);
+        EXPECT_EQ(stats.posts, 2 * ((13 + depth - 1) / depth));
+    }
+}
+
+struct MockSignal {
+    explicit MockSignal(int) {}
+    static inline int notifications = 0;
+    void NotifyAll() { ++notifications; }
+    Result WaitFor(std::chrono::milliseconds) { return { false }; }
+};
+
+TEST(NativeReadPlan, CqeMaskToleratesReorderingButRejectsLossAndFailedWr)
+{
+    MockSignal::notifications = 0;
+    CompletionGroup<MockSignal> group(CHAIN);
+    for (size_t i = CHAIN; i > 1; --i) {
+        group.Complete(i - 1, false);
+    }
+    group.Complete(31, false);
+    EXPECT_FALSE(group.Success(CHAIN, 0));
+    EXPECT_EQ(MockSignal::notifications, 0);
+    group.Complete(0, false);
+    EXPECT_TRUE(group.Success(CHAIN, 0));
+    EXPECT_FALSE(group.Success(CHAIN - 1, 0));
+    EXPECT_EQ(MockSignal::notifications, 1);
+    CompletionGroup<MockSignal> errors(CHAIN);
+    for (size_t i = 0; i < CHAIN; ++i) {
+        errors.Complete(i, i == CHAIN - 1);
+    }
+    EXPECT_FALSE(errors.Success(CHAIN, 1));
+    EXPECT_EQ(MockSignal::notifications, 2);
+}
+
+struct AsyncSignal {
+    explicit AsyncSignal(int) {}
+    void NotifyAll() { ready.set_value(); }
+    Result WaitFor(std::chrono::milliseconds timeout)
+    {
+        return { ready.get_future().wait_for(timeout) == std::future_status::ready };
+    }
+    std::promise<void> ready;
+};
+
+TEST(NativeReadPlan, WaitOnceForConcurrentCompletions)
+{
+    CompletionGroup<AsyncSignal> group(CHAIN);
+    auto poll = [&](size_t first) {
+        for (size_t i = first; i < CHAIN; i += 2) {
+            group.Complete(i, false);
+        }
+    };
+    std::thread even(poll, 0);
+    std::thread odd(poll, 1);
+    EXPECT_TRUE(group.Success(CHAIN, 5000));
+    even.join();
+    odd.join();
+    EXPECT_TRUE(group.Success(CHAIN, 0));
+}
+
+TEST(NativeReadPlan, ReadScatterOnlyFoldsContiguousSourceWithinRegisteredSegment)
+{
+    Piece items[] = { { 100, 200, 9000, 8 }, { 100, 208, 7300, 12 }, { 100, 220, 7500, 4 },
+                      { 100, 225, 9980, 8 } };
+    EXPECT_EQ(ScatterCount(items, 4, 6, 32), 3u);
+    EXPECT_EQ(ScatterCount(items, 4, 2, 32), 2u);
+    EXPECT_EQ(ScatterCount(items, 4, 6, 20), 2u);
+    EXPECT_EQ(ScatterCount(items, 4, 1, 20), 1u);
+    items[1].segment = 208;
+    EXPECT_EQ(ScatterCount(items, 4, 6, 32), 1u);
+}
+
+TEST(NativeReadPlan, PipelineDrainsPreviousChainsAfterPartialPost)
+{
+    Plan plan;
+    for (size_t rail = 0; rail < 2; ++rail) {
+        ASSERT_TRUE(plan.Add(rail, 100, 100, 900 + rail * 100, 80, 1));
+    }
+    for (bool failed : { false, true }) {
+        NativeReadStats stats;
+        size_t waits = 0;
+        auto post = [&](size_t rail, const Piece *, size_t n, Submitted &out) {
+            ++stats.posts;
+            EXPECT_EQ(rail, (stats.posts - 1) % 2);
+            bool reject = failed && stats.posts == 4;
+            out.count = reject ? 3u : n;
+            out.bytes = out.count;
+            out.dstSges = out.count;
+            return Result{ !reject };
+        };
+        auto wait = [&](size_t rail, const Submitted &out, uint64_t &completed) {
+            EXPECT_EQ(rail, waits % 2);
+            EXPECT_GE(stats.posts, 4u);
+            ++waits;
+            completed += out.count;
+            return Result{};
+        };
+        EXPECT_EQ(Execute<Result>(plan, stats, post, wait, 16, 3).IsError(), failed);
+        EXPECT_EQ(waits, failed ? 4u : 10u);
+        EXPECT_EQ(stats.bytes, failed ? 51u : 160u);
+        EXPECT_EQ(stats.dstSges, stats.bytes);
+        EXPECT_EQ(stats.completed, stats.wrs);
+        EXPECT_TRUE(stats.drained);
+    }
+}
+
+TEST(NativeReadPlan, RefillReusesOneSlotBeforeWaveDrains)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 500, 67, 1));
+    for (bool refill : { false, true }) {
+        NativeReadStats stats;
+        size_t waits = 0;
+        auto post = [&](size_t, const Piece *p, size_t n, Submitted &out) {
+            EXPECT_EQ(n, 1u);
+            EXPECT_LT(stats.posts - waits, 3u);
+            if (++stats.posts == 4) {
+                EXPECT_EQ(waits, refill ? 1u : 3u);
+            }
+            out.count = n;
+            out.keys[0] = p->destination;
+            return Result{};
+        };
+        auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+            EXPECT_EQ(out.keys[0], 500 + waits++);
+            completed += out.count;
+            return Result{};
+        };
+        ASSERT_TRUE(Execute<Result>(plan, stats, post, wait, 1, 3, refill).IsOk());
+        EXPECT_EQ(waits, 67u);
+        EXPECT_TRUE(stats.drained);
+    }
+}
+
+TEST(NativeReadPlan, RefillStopsAfterFirstFailedWaitAndReapsEveryPostedPrefix)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 500, 31, 1));
+    ASSERT_TRUE(plan.Add(1, 100, 100, 600, 9, 1));
+    NativeReadStats stats;
+    size_t waits = 0;
+    auto post = [&](size_t, const Piece *, size_t n, Submitted &out) {
+        ++stats.posts;
+        out.count = n;
+        return Result{};
+    };
+    auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+        ++waits;
+        completed += out.count - size_t(waits == 2);
+        return Result{ waits != 2 };
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, 4, 2, true).IsError());
+    EXPECT_EQ(stats.posts, 5u);
+    EXPECT_EQ(waits, stats.posts);
+    EXPECT_FALSE(stats.drained);
+    EXPECT_EQ(stats.wrs, 20u);
+    EXPECT_EQ(stats.completed, 19u);
+}
+
+TEST(NativeReadPlan, SaturationDrainsOwnChainsBeforeSleepingAndNeverRepostsAReceivedPrefix)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 500, 8, 1));
+    NativeReadStats stats;
+    size_t waits = 0;
+    auto post = [&](size_t, const Piece *p, size_t n, Submitted &out) {
+        if (stats.posts - waits == 2) {
+            EXPECT_TRUE(out.canDrain);
+            out.blockedCredits = n;
+            return Result{ false };
+        }
+        EXPECT_EQ(p->destination, 500 + stats.posts);
+        ++stats.posts;
+        out.count = n;
+        return Result{};
+    };
+    auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+        ++waits;
+        completed += out.count;
+        return Result{};
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, 1, 4).IsOk());
+    EXPECT_EQ(stats.posts, 8u);
+    EXPECT_EQ(waits, 8u);
+    EXPECT_EQ(stats.creditStalls, 6u);
+    EXPECT_TRUE(stats.drained);
+}
+
+TEST(NativeReadPlan, InitialSubmissionsAcrossThreadsUseAllRails)
+{
+    RailCursor cursor;
+    std::vector<std::future<size_t>> jobs;
+    for (size_t i = 0; i < 16; ++i) {
+        jobs.emplace_back(std::async(std::launch::async, [&] {
+            EXPECT_EQ(cursor.Next(1), 0u);
+            return cursor.Next(4);
+        }));
+    }
+    std::array<size_t, 4> counts{};
+    for (auto &job : jobs) {
+        ++counts.at(job.get());
+    }
+    for (auto value : counts) {
+        EXPECT_EQ(value, 4u);
+    }
+}
+
+TEST(NativeReadPlan, GroupRetainsPeerIdentityAcrossSlotReuse)
+{
+    std::string address(96, 'a');
+    std::string instance(96, 'b');
+    auto posted = std::make_shared<CompletionGroup<MockSignal>>(CHAIN, address, instance);
+    auto late = posted;
+    address.clear();
+    instance.clear();
+    posted.reset();
+    EXPECT_EQ(late->Address(), std::string(96, 'a'));
+    EXPECT_EQ(late->Instance(), std::string(96, 'b'));
+}
+
+struct IndexedEvent {
+    explicit IndexedEvent(uint64_t key) : id(key) {}
+    IndexedEvent(const IndexedEvent &) = delete;
+    uint64_t GetRequestId() { return id; }
+    uint64_t id;
+};
+
+using Block = EventBlock<IndexedEvent>;
+static auto MakeBlock(const uint64_t *keys, size_t count)
+{
+    auto block = std::make_shared<Block>(count);
+    for (size_t i = 0; i < count; ++i) {
+        (*block)[i].emplace(keys[i]);
+    }
+    return block;
+}
+
+TEST(NativeReadPlan, DirectEventsRejectCollisionWithoutPublishingAPrefix)
+{
+    DirectEvents<IndexedEvent> events;
+    constexpr uint64_t wrap = uint64_t{ 1 } << 40;
+    uint64_t keys[]{ wrap - 1, 0, 1 };
+    uint64_t conflict[]{ 4094, 4095, 4096 };
+    ASSERT_TRUE(events.TryInsert(keys, 3, MakeBlock(keys, 3)));
+    EXPECT_FALSE(events.TryInsert(conflict, 3, MakeBlock(conflict, 3)));
+    EXPECT_FALSE(events.Erase(conflict + 1, 2));
+    EXPECT_EQ(events.Size(), 3U);
+    std::shared_ptr<IndexedEvent> alias;
+    for (const auto &id : conflict) {
+        EXPECT_FALSE(events.Find(id, alias));
+    }
+    ASSERT_TRUE(events.Erase(keys, 3));
+    ASSERT_TRUE(events.TryInsert(conflict, 3, MakeBlock(conflict, 3)));
+    EXPECT_FALSE(events.Erase(keys, 3));
+    EXPECT_TRUE(events.Find(conflict[1], alias));
+    EXPECT_TRUE(events.Erase(conflict, 3));
+    EXPECT_EQ(events.Size(), 0U);
+}
+
+TEST(NativeReadPlan, IndexedPartialPostKeepsAcceptedPrefixUntilLatePollerReleasesIt)
+{
+    DirectEvents<IndexedEvent> events;
+    uint64_t keys[]{ 63, 64, 65, 66 };
+    auto batch = MakeBlock(keys, 4);
+    std::weak_ptr<Block> lifetime(batch);
+    ASSERT_TRUE(events.TryInsert(keys, 4, batch));
+    batch.reset();
+    ASSERT_TRUE(events.Erase(keys + 2, 2));
+    ASSERT_EQ(events.Size(), 2U);
+    std::promise<void> polled, resume;
+    auto task = std::async(std::launch::async, [&] {
+        std::shared_ptr<IndexedEvent> alias;
+        bool ok = events.Find(keys[1], alias);
+        polled.set_value();
+        resume.get_future().wait();
+        return ok && alias->GetRequestId() == keys[1];
+    });
+    polled.get_future().wait();
+    EXPECT_FALSE(events.Erase(keys, 4));
+    EXPECT_TRUE(events.Erase(keys, 1));
+    EXPECT_TRUE(events.Erase(keys + 1, 1));
+    EXPECT_EQ(events.Size(), 0U);
+    EXPECT_FALSE(lifetime.expired());
+    resume.set_value();
+    EXPECT_TRUE(task.get());
+    EXPECT_TRUE(lifetime.expired());
+}
+
+TEST(NativeReadPlan, DirectEventsConcurrentProducersDoNotSplitAChain)
+{
+    DirectEvents<IndexedEvent> events;
+    uint64_t first[]{ 4095, 4096, 4097 };
+    uint64_t second[]{ 8190, 8191, 8192 };
+    std::promise<void> ready;
+    auto start = ready.get_future().share();
+    auto claim = [&](const uint64_t *keys) {
+        auto block = MakeBlock(keys, 3);
+        start.wait();
+        return events.TryInsert(keys, 3, block);
+    };
+    auto a = std::async(std::launch::async, claim, first);
+    auto b = std::async(std::launch::async, claim, second);
+    ready.set_value();
+    const bool won = a.get();
+    ASSERT_NE(won, b.get());
+    EXPECT_EQ(events.Size(), 3U);
+    EXPECT_FALSE(events.Erase(won ? second : first, 3));
+    EXPECT_TRUE(events.Erase(won ? first : second, 3));
+    EXPECT_EQ(events.Size(), 0U);
+}
+
+TEST(NativeReadPlan, DirectEventsValidateBoundariesBeforePublishing)
+{
+    DirectEvents<IndexedEvent> events;
+    uint64_t keys[]{ 62, 64 };
+    EXPECT_FALSE(events.TryInsert(keys, 2, MakeBlock(keys, 2)));
+    EXPECT_FALSE(events.Erase(keys, 2));
+    EXPECT_FALSE(events.Erase(nullptr, 0));
+    EXPECT_FALSE(events.Erase(keys, 65));
+    ++keys[0];
+    auto block = MakeBlock(keys, 2);
+    (*block)[1].reset();
+    EXPECT_FALSE(events.TryInsert(keys, 2, block));
+    EXPECT_EQ(events.Size(), 0U);
+}
+
+TEST(NativeReadPlan, TraceUsesLastDistinctCqeAndOnlyAfterDrain)
+{
+    ChainTrace chain(3);
+    chain.Complete(2, { 1, 2 });
+    chain.Complete(0, { 2, 3 });
+    chain.Complete(2, { 3, 4 });
+    EXPECT_NE(chain.pending, 0U);
+    EXPECT_EQ(chain.notify, 0U);
+    BatchTrace result;
+    chain.postBegin = 1;
+    chain.postEnd = 2;
+    chain.eventBlocks = 1;
+    chain.eventEntries = 3;
+    chain.wrMetricSamples = 3;
+    chain.eventBuildNs = 50;
+    result.Observe(chain, 3, 100);
+    EXPECT_EQ(result.eventBlocks, 0U);
+    EXPECT_EQ(result.chains, 0U);
+    chain.Complete(1, { 6, 7 });
+    chain.Complete(0, { 8, 9 });
+    ASSERT_EQ(chain.pending, 0U);
+    ASSERT_EQ(chain.poll.begin, 6U);
+    EXPECT_EQ(chain.poll.end, 7U);
+    EXPECT_GE(chain.notify, chain.poll.end);
+    result.Observe(chain, 3, chain.notify + 5);
+    EXPECT_EQ(result.eventBlocks, 1U);
+    EXPECT_EQ(result.eventEntries, 3U);
+    EXPECT_EQ(result.wrMetricSamples, 3U);
+    EXPECT_EQ(result.eventBuildNs, 50U);
+    ASSERT_EQ(result.chains, 1U);
+    EXPECT_EQ(result.waitPending, 1U);
+    EXPECT_EQ(result.pendingNs + result.notifyToReturnNs, chain.notify + 2);
+    EXPECT_EQ(result.postCallNs, 1U);
+    EXPECT_EQ(result.postToPollNs, 5U);
+    EXPECT_EQ(result.pollToNotifyNs, chain.notify - 7);
+    EXPECT_EQ(result.intervals.count, 1U);
+}
+
+TEST(NativeReadPlan, TraceDoesNotInferTransferFromPendingWaitOrLateNotification)
+{
+    ChainTrace chain(1);
+    chain.pending = 0;
+    chain.postBegin = 5;
+    chain.postEnd = 10;
+    chain.poll = { 7, 9 };
+    chain.notify = 90;
+    BatchTrace result;
+    result.Observe(chain, 100, 108);
+    EXPECT_EQ(result.earlyCqe, 1U);
+    EXPECT_EQ(result.postToPollNs, 0U);
+    EXPECT_EQ(result.pollToNotifyNs, 81U);
+    EXPECT_EQ(result.waitReady, 1U);
+    EXPECT_EQ(result.readyBacklogNs, 10U);
+    EXPECT_EQ(result.notifyToReturnNs, 8U);
+    EXPECT_EQ(result.intervals.count, 0U);
+    chain.poll = { 10, 12 };
+    result.Observe(chain, 11, 108);
+    EXPECT_EQ(result.waitPending, 1U);
+    EXPECT_EQ(result.intervals.count, 0U);
+}
+
+TEST(NativeReadPlan, TraceRejectsIntraBatchPipelineAndCountsReversedReturnsOnce)
+{
+    TraceHistory history;
+    BatchTrace later;
+    later.intervals.values[0] = { 30, 50 };
+    later.intervals.values[1] = { 32, 70 };
+    later.intervals.count = 2;
+    history.Record(later);
+    EXPECT_EQ(later.overlapNs, 0U);
+    BatchTrace earlier;
+    earlier.intervals.values[0] = { 20, 40 };
+    earlier.intervals.count = 1;
+    history.Record(earlier);
+    EXPECT_EQ(earlier.overlapNs, 10U);
+    for (auto window : { TraceWindows::Window{ 70, 80 }, TraceWindows::Window{ 10, 20 } }) {
+        BatchTrace next;
+        next.intervals.values[0] = window;
+        next.intervals.count = 1;
+        history.Record(next);
+        EXPECT_EQ(next.overlapNs, 0U);
+    }
+}
+
+TEST(NativeReadPlan, TraceBoundsWindowsWithoutDroppingTotals)
+{
+    BatchTrace batch;
+    ChainTrace chain(1);
+    chain.pending = 0;
+    for (size_t i = 0; i < 256; ++i) {
+        chain.postBegin = 5 + i;
+        chain.postEnd = 6 + i;
+        chain.poll = { 8 + i, 10 + i };
+        chain.notify = 12 + i;
+        batch.Observe(chain, 11 + i, 14 + i);
+    }
+    EXPECT_EQ(batch.chains, 256U);
+    EXPECT_EQ(batch.intervals.count, TraceWindows::MAX_WINDOWS);
+    EXPECT_EQ(batch.waitPending, batch.chains);
+    EXPECT_EQ(batch.pendingNs + batch.notifyToReturnNs, 3 * batch.chains);
+}
+
+TEST(NativeReadPlan, ProviderBadWrMustBelongToSubmittedList)
+{
+    int chain[4]{};
+    int other = 0;
+    EXPECT_EQ(Accepted(chain, 4, &chain[0], false), 0u);
+    EXPECT_EQ(Accepted(chain, 4, &chain[2], false), 2u);
+    EXPECT_EQ(Accepted(chain, 4, &chain[2], true), 4u);
+    EXPECT_EQ(Accepted(chain, 4, &other, false), 4u);
+    EXPECT_EQ(Accepted<int>(chain, 4, nullptr, false), 4u);
+}
+}  // namespace
+}  // namespace datasystem::urma_read
