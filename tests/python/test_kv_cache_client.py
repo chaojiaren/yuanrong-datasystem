@@ -595,6 +595,61 @@ class TestKVClientMethods(unittest.TestCase):
         self.assertEqual(locations[0][0], len(value))
         self.assertEqual(len(locations[0][1]), 1)
         self.assertEqual(locations[1], (0, []))
+    def test_read_intervals_exact(self):
+        """
+        Features: Exact byte ranges are returned in input order with repeated keys split across rounds.
+        """
+        Context.set_trace_id("test_read_intervals_exact")
+        client = KVClient(self.host, self.port)
+        client.init()
+        self.assertTrue(client.supports_read_intervals())
+
+        key = self.random_str()
+        key2 = self.random_str()
+        missing = self.random_str()
+        data = b"0123456789abcdef"
+        try:
+            client.set(key, data)
+            client.set(key2, b"xyz")
+            parts = client.read_intervals([(key, 2, 4), (key, 8, 4)])
+            self.assertEqual([bytes(part.immutable_data()) for part in parts], [data[2:6], data[8:12]])
+            self.assertEqual(parts.native_calls, 2)
+
+            parts = client.read_intervals([(key2, 0, 2), (key, 4, 3)])
+            self.assertEqual([bytes(part.immutable_data()) for part in parts], [b"xy", data[4:7]])
+            self.assertEqual(parts.native_calls, 1)
+
+            with self.assertRaises(RuntimeError):
+                client.read_intervals([(missing, 0, 1)])
+        finally:
+            for item in (key, key2):
+                if client.exist([item]) == [True]:
+                    client.delete([item])
+
+    def test_read_packed_intervals_exact(self):
+        """
+        Features: Packed reads return interleaved key ranges in input order with one native call.
+        """
+        Context.set_trace_id("test_read_packed_intervals_exact")
+        client = KVClient(self.host, self.port)
+        client.init()
+        self.assertTrue(client.supports_packed_intervals())
+        key = "hs1." + "d" * 64 + ".m.data2." + "e" * 64 + ".16." + "f" * 64
+        data = b"0123456789abcdef"
+        try:
+            client.set(key, data)
+            client.set_packed_intervals(True)
+            parts = client.read_intervals([(key, 6, 2), (key, 0, 4)])
+            self.assertEqual([bytes(part.immutable_data()) for part in parts], [data[6:8], data[0:4]])
+            self.assertEqual(parts.native_calls, 1)
+
+            full = client.read_intervals([(key, 0, 8), (key, 8, 8)])
+            self.assertEqual(full.native_calls, 1)
+            self.assertEqual(bytes(full.compact_view(0, 2)), data)
+        finally:
+            client.set_packed_intervals(False)
+            if client.exist([key]) == [True]:
+                client.delete([key])
 
     def test_expire(self):
         """

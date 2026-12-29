@@ -546,7 +546,7 @@ Status ClientWorkerRemoteApi::Get(const GetParam &getParam, uint32_t &version, G
     std::shared_ptr<UrmaManager::BufferHandle> ubBufferHandle;
     uint8_t *ubBufferPtr = nullptr;
     uint64_t ubBufferSize = 0;
-    if (!usesDeviceTransport && !IsShmEnable() && CanAcceptUrmaInfo()) {
+    if (!req.read_interval_counts_size() && !usesDeviceTransport && !IsShmEnable() && CanAcceptUrmaInfo()) {
         if (getParam.ubPreAllocHandle != nullptr) {
             auto *handle = static_cast<const UrmaManager::BufferHandle *>(getParam.ubPreAllocHandle);
             UrmaRemoteAddrPb urmaInfo;

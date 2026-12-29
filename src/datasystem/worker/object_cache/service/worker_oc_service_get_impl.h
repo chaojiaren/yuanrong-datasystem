@@ -53,6 +53,11 @@ namespace object_cache {
 
 using QueryMetaMap = std::unordered_map<std::string, master::QueryMetaInfoPb>;
 
+class IntervalOwnerTable;
+namespace packed {
+struct Group;
+}
+
 class WorkerOcServiceGetImpl : public WorkerOcServiceCrudCommonApi,
                                public std::enable_shared_from_this<WorkerOcServiceGetImpl> {
 public:
@@ -264,6 +269,13 @@ public:
                                  int32_t timeoutMs, UbHealthSummary &summary);
 
 private:
+    Status GetPacked(const GetReqPb &req, const std::string &tenantId,
+                     std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> api);
+    Status LoadPacked(const GetReqPb &req, const std::vector<std::string> &keys,
+                      const std::vector<packed::Group> &groups, std::vector<RpcMessage> &output, bool allowHints);
+    Status FetchPacked(const std::string &address, BatchGetObjectRemoteReqPb &batch, std::vector<RpcMessage> &out,
+                       bool &rejected);
+
     struct PeerTransportEntry {
         std::shared_ptr<WorkerRemoteWorkerTransApi> api;
         std::weak_ptr<const cluster::TopologySnapshot> topology;
@@ -1255,6 +1267,7 @@ private:
 
     Status GetPeerTransportApi(const HostPort &peer, std::shared_ptr<WorkerRemoteWorkerTransApi> &api);
     TbbTransportStubTable transportApiTable_;
+    std::shared_ptr<IntervalOwnerTable> ownerHints_;
 };
 
 }  // namespace object_cache

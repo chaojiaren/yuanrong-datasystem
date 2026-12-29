@@ -1291,3 +1291,14 @@ vector+set per failover call.
 - `KVClient.query_object_sizes` uses `QuerySize(..., requireComplete=true)` so failed or incomplete metadata replies fail instead of returning zero sizes; absent keys retain a 0 size, and worker `QuerySize` skips requester location registration.
 - `KVClient.get_object_locations` maps `GetObjMetaInfo` results to ordered `(size, worker_locations)` pairs under the client tenant.
 - Regression: `tests/python/test_kv_cache_client.py::TestKVClientMethods::test_query_object_sizes_and_locations`.
+## Exact interval reads over the local Get route
+
+- `KVClient.read_intervals` accepts `(key, offset, size)` ranges and returns `ReadOnlyBuffer` entries in input order. Repeated keys are split into independent rounds so each native `ReadIntervals` call carries one range per unique key.
+- `ObjectClientImpl::Read` reuses the existing local-worker Get path with `ReadRangeParam` offsets; `GetFromLocalWorker` now forwards `readParams`. Truncated ranges, missing keys and partial native results fail the whole call.
+- Regression: `tests/python/test_interval_reads.py` and `tests/python/test_kv_cache_client.py::TestKVClientMethods::test_read_intervals_exact`.
+
+## Packed multi-interval reads
+
+- With `set_packed_intervals(True)`, `KVClient.read_intervals` groups repeated intervals for one `hs1` data2/data3/data4 memory key into one packed `GetReqPb` (`read_interval_counts`, flat offsets/sizes) and returns ordered `_IntervalSlice` views; all-singleton batches still use the regular interval round.
+- Client `ReadPackedIntervals` validates protocol v1 replies and payload-part assignment; worker `GetPacked` pins and copies local objects or fetches packed ranges from remote owners via `BatchGetObjectRemote` v1. Bounds are 256 intervals/key, 10000 total, 64 MiB; legacy workers reject nonempty packed requests without retry.
+- Regression: `tests/python/test_interval_reads.py` and `tests/python/test_kv_cache_client.py::TestKVClientMethods::test_read_packed_intervals_exact`.

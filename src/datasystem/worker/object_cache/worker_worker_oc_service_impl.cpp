@@ -14,7 +14,9 @@
 /**
  * Description: Defines the worker worker service processing main class.
  */
+#include "datasystem/worker/object_cache/packed_intervals.h"
 #include "datasystem/worker/object_cache/worker_worker_oc_service_impl.h"
+#include "datasystem/worker/object_cache/interval_owner_hints.h"
 
 #include "datasystem/worker/object_cache/service/worker_oc_service_append_impl.h"
 
@@ -1333,12 +1335,68 @@ Status WorkerWorkerOCServiceImpl::PrepareBatchGetObjectRemoteReq(BatchGetObjectR
     return CheckConnectionStable(connectionReq, req.urma_instance_id());
 }
 
+Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteReqPb &req,
+                                                    BatchGetObjectRemoteRspPb &rsp, std::vector<RpcMessage> &payload,
+                                                    bool &pending)
+{
+    pending = false;
+    std::vector<packed::Group> groups;
+    RETURN_IF_NOT_OK(packed::Validate(req.requests_size(), req.read_interval_counts(), req.interval_offsets(),
+                                      req.interval_sizes(), [&](int i) -> const std::string & {
+                                          return req.requests(i).object_key();
+                                      }, groups));
+    CHECK_FAIL_RETURN_STATUS(req.comm_id().empty() && !req.packed_rail_count(), K_INVALID,
+                             "Unsupported packed read transport");
+    auto pinned = std::make_shared<std::vector<packed::Source>>(groups.size());
+    for (int i = 0; i < req.requests_size(); ++i) {
+        const auto &item = req.requests(i);
+        CHECK_FAIL_RETURN_STATUS(item.version() && item.data_size() == groups[i].objectSize
+                                     && item.read_offset() == item.data_size() && item.read_size() == groups[i].bytes
+                                     && item.comm_id().empty() && !item.has_ucp_info() && !item.has_urma_info()
+                                     && !item.has_hixl_reader(),
+                                 K_INVALID, "Invalid packed source request");
+        RETURN_IF_NOT_OK(packed::Pin(*ocClientWorkerSvc_->objectTable_, item.object_key(), groups[i], item.version(),
+                                     WorkerOcServiceCrudCommonApi::ShmEnable(), (*pinned)[i]));
+    }
+    rsp.mutable_responses()->Reserve(req.requests_size());
+    payload.reserve(groups.size());
+    for (int i = 0; i < req.requests_size(); ++i) {
+        const auto &src = (*pinned)[i];
+        const auto &group = groups[i];
+        auto *result = rsp.add_responses();
+        result->set_data_size(group.bytes);
+        result->set_create_time(src.version);
+        RETURN_IF_NOT_OK(packed::Copy(src, group, req.interval_offsets(), req.interval_sizes(),
+                                      payload.emplace_back()));
+        result->set_data_source(DataTransferSource::DATA_IN_PAYLOAD);
+    }
+    rsp.set_read_interval_version(packed::VERSION);
+    return Status::OK();
+}
+
 Status WorkerWorkerOCServiceImpl::BatchGetObjectRemoteImpl(BatchGetObjectRemoteReqPb &req,
                                                            BatchGetObjectRemoteRspPb &rsp,
                                                            std::vector<RpcMessage> &payload,
                                                            std::vector<HitSource> &stagedHits,
                                                            BatchTransportContext &batchTransportContext)
 {
+    if (req.read_interval_counts_size()) {
+        CHECK_FAIL_RETURN_STATUS(!req.has_hixl_reader() && !batchTransportContext.IsUrmaTcpFallback(),
+                                 K_INVALID, "Packed reads require an explicit supported transport");
+        bool pending = false;
+        auto rc = ReadPackedSources(req, rsp, payload, pending);
+        if (rc.IsOk() || pending) {
+            return rc;
+        }
+        payload.clear();
+        rsp.Clear();
+        rsp.set_read_interval_version(packed::VERSION);
+        VLOG(1) << "HiSparse packed rejected code=" << static_cast<int>(rc.GetCode());
+        auto *error = rsp.add_responses()->mutable_error();
+        error->set_error_code(rc.GetCode());
+        error->set_error_msg(rc.GetMsg());
+        return Status::OK();
+    }
     PerfPoint point(PerfKey::WORKER_SERVER_BATCH_GET_REMOTE);
     batchTransportContext.hixlReader = req.has_hixl_reader() ? &req.hixl_reader() : nullptr;
     if (IsUrmaEnabled() && !batchTransportContext.IsUrmaTcpFallback()) {
