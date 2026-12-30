@@ -172,9 +172,10 @@ install_file_pattern(
 
 ############################################################
 # URMA shared libraries (6 so files: libtpsa, libummu, liburma,
-# liburma_common, liburma_ubagg, liburma-udma).
-# liburma is linked at compile time; the others are its transitive
-# DT_NEEDED dependencies. All must be shipped alongside libdatasystem.so.
+# liburma_common, liburma_ubagg, liburma-udma) plus the URMA provider
+# directory (urma/liburma_ubagg.so.0.0.3, urma/liburma-udma.so) that
+# liburma dlopens relative to its own path. All must be shipped
+# alongside libdatasystem.so.
 ############################################################
 if (BUILD_WITH_URMA)
     set(URMA_LIB_FILES)
@@ -194,6 +195,18 @@ if (BUILD_WITH_URMA)
     list(REMOVE_DUPLICATES URMA_LIB_FILES)
     install(FILES ${URMA_LIB_FILES} DESTINATION ${DATASYSTEM_SDK_USER_LIBPATH})
     install(FILES ${URMA_LIB_FILES} DESTINATION ${DATASYSTEM_SDK_USER_NEW_LIBPATH})
+
+    set(URMA_PROVIDER_LIB_FILES)
+    if (EXISTS "${URMA_LIB_LOCATION}/urma")
+        file(GLOB URMA_PROVIDER_LIB_FILES
+                "${URMA_LIB_LOCATION}/urma/liburma_ubagg.so*"
+                "${URMA_LIB_LOCATION}/urma/liburma-udma.so*")
+        list(REMOVE_DUPLICATES URMA_PROVIDER_LIB_FILES)
+    endif()
+    if (URMA_PROVIDER_LIB_FILES)
+        install(FILES ${URMA_PROVIDER_LIB_FILES} DESTINATION ${DATASYSTEM_SDK_USER_LIBPATH}/urma)
+        install(FILES ${URMA_PROVIDER_LIB_FILES} DESTINATION ${DATASYSTEM_SDK_USER_NEW_LIBPATH}/urma)
+    endif()
 endif()
 
 ############################################################
@@ -231,6 +244,9 @@ if (BUILD_PYTHON_API)
 
     if (BUILD_WITH_URMA)
         list(APPEND PYTHON_LIB_PATTERNS ${URMA_LIB_FILES})
+        if (URMA_PROVIDER_LIB_FILES)
+            install(FILES ${URMA_PROVIDER_LIB_FILES} DESTINATION ${CMAKE_BINARY_DIR}/python_lib/urma)
+        endif()
     endif()
 
     package_python(yr/datasystem

@@ -26,14 +26,16 @@ if (BUILD_WITH_URMA OR BUILD_WITH_URMA_MOCK)
         urma_port_status_provider.cpp
     )
     # Real URMA: link liburma at compile time (the ds_urma_* shims call
-    # symbols resolved by -lurma directly). The bonding CR query is exported
-    # by liburma_ubagg, so link that library explicitly as well. liburma-udma
-    # remains a transitive runtime dependency and is shipped in the package.
-    # libtpsa provides ub_str_to_* symbols that liburma.so references but does
-    # not declare in its DT_NEEDED, so it must be linked explicitly.
+    # symbols resolved by -lurma directly). liburma dlopens its providers from
+    # the "urma" directory next to liburma.so; linking the top-level
+    # liburma_ubagg as well would load a second ub_agg provider and make the
+    # dlopened provider fail with "Bond worker already created". Optional
+    # bondp helpers are resolved at runtime instead. libtpsa provides
+    # ub_str_to_* symbols that liburma.so references but does not declare in
+    # its DT_NEEDED, so it is linked explicitly.
     # Mock URMA: no real library needed (weak-symbol dispatch, no dlopen).
     if (BUILD_WITH_URMA)
-        list(APPEND URMA_DEPEND_LIBS ${URMA_LIBRARY} ${URMA_UBAGG_LIBRARY})
+        list(APPEND URMA_DEPEND_LIBS ${URMA_LIBRARY} ${CMAKE_DL_LIBS})
         find_library(URMA_TPSA_LIBRARY tpsa PATHS ${URMA_LIB_LOCATION} DOC "URMA tpsa library")
         if (URMA_TPSA_LIBRARY)
             list(APPEND URMA_DEPEND_LIBS ${URMA_TPSA_LIBRARY})

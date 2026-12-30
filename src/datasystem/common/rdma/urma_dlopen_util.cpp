@@ -22,6 +22,10 @@
 // ============================================================================
 #ifndef USE_URMA_MOCK
 
+#include <dlfcn.h>
+
+#include <cstring>
+
 #include "datasystem/common/log/log.h"
 
 namespace datasystem {
@@ -181,9 +185,36 @@ int ds_urma_poll_jfc(urma_jfc_t *jfc, int max_cr, urma_cr_t *complete_records)
 }
 
 #ifdef BONDP_HAS_DATAPATH_QUERY
+namespace {
+using BondpGetCrLocalPortIdFn = bondp_port_id_t (*)(const urma_cr_t *);
+
+BondpGetCrLocalPortIdFn ResolveBondpGetCrLocalPortId()
+{
+    void *sym = dlsym(RTLD_DEFAULT, "bondp_get_cr_local_port_id");
+    if (sym == nullptr) {
+        void *handle = dlopen("liburma_ubagg.so.0", RTLD_LAZY | RTLD_NOLOAD);
+        if (handle != nullptr) {
+            sym = dlsym(handle, "bondp_get_cr_local_port_id");
+        }
+    }
+    if (sym == nullptr) {
+        LOG(WARNING) << "[URMA_CONNECT] bondp_get_cr_local_port_id is unavailable, local port attribution disabled";
+        return nullptr;
+    }
+    BondpGetCrLocalPortIdFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(sym), "function pointer size mismatch");
+    std::memcpy(&fn, &sym, sizeof(fn));
+    return fn;
+}
+}  // namespace
+
 bondp_port_id_t ds_bondp_get_cr_local_port_id(const urma_cr_t *cr)
 {
-    return bondp_get_cr_local_port_id(cr);
+    static auto fn = ResolveBondpGetCrLocalPortId();
+    if (fn == nullptr) {
+        return bondp_port_id_t{};
+    }
+    return fn(cr);
 }
 #endif
 
