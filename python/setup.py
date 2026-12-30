@@ -51,6 +51,7 @@ package_datas = {
     '': [
         '*.so*',
         'lib/*.so*',
+        'lib/urma/*',
         '.commit_id',
     ]
 }
@@ -107,6 +108,8 @@ def get_all_dependencies():
     for module_path in transfer_engine_module_matches:
         all_dependencies.update(get_dependencies(str(module_path)))
     for item in src_path.rglob('*'):
+        if item.is_dir():
+            continue
         all_dependencies.update(get_dependencies(item))
     # Preserve all URMA-related so files regardless of ldd resolution.
     # liburma_ubagg.so.0 and liburma-udma.so.0 are NOT in liburma's DT_NEEDED,
@@ -159,6 +162,8 @@ class BuildPy(build_py):
         lib_dir = os.path.join(datasystem_lib_dir, 'lib')
         lib_path = Path(lib_dir)
         for item in lib_path.rglob('*'):
+            if item.is_dir():
+                continue
             if item.name not in all_dependencies_for_datasystem:
                 item.unlink()
 

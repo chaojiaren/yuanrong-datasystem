@@ -172,7 +172,13 @@ def get_all_dependencies():
     for module_path in transfer_engine_module_matches:
         all_dependencies.update(get_dependencies(module_path))
     for item in src_path.rglob("*"):
+        if item.is_dir():
+            continue
         all_dependencies.update(get_dependencies(item))
+    for pattern in ("libtpsa.so*", "libummu.so*", "liburma*.so*"):
+        for item in src_path.rglob(pattern):
+            if not item.is_dir():
+                all_dependencies.add(item.name)
     return all_dependencies
 
 
