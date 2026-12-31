@@ -29,6 +29,7 @@ DS_DECLARE_bool(urma_event_mode);
 DS_DECLARE_bool(enable_ub_fault_isolation);
 DS_DECLARE_uint32(ub_numa_rr_type);
 DS_DECLARE_uint32(ub_numa_src_chip_policy);
+DS_DECLARE_bool(urma_wr_numa_drv_ext);
 DS_DECLARE_string(shared_memory_distribution_policy);
 DS_DECLARE_bool(urma_register_whole_arena);
 DS_DECLARE_uint32(urma_log_threshold_us);

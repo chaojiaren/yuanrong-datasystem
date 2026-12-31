@@ -99,24 +99,13 @@ constexpr std::chrono::seconds ORPHAN_SWEEP_INTERVAL{60};
 constexpr size_t ORPHAN_SWEEP_BATCH = 2048;
 constexpr uint32_t ORPHAN_SWEEP_LOCK_WAIT_MS = 100;
 
-uint32_t GetUrmaManagerExperimentEnv(const char *name, uint32_t defaultValue)
+bool UrmaWrNumaDrvExtEnabled()
 {
-    const char *value = std::getenv(name);
-    if (value == nullptr || *value == '\0') {
-        return defaultValue;
-    }
-    char *end = nullptr;
-    const auto parsed = std::strtoul(value, &end, 10);
-    if (end == value || *end != '\0') {
-        return defaultValue;
-    }
-    return static_cast<uint32_t>(parsed);
-}
-
-bool UrmaExperimentDisableNumaExt()
-{
-    static const bool disabled = GetUrmaManagerExperimentEnv("DS_URMA_EXP_NO_NUMA_EXT", 0) != 0;
-    return disabled;
+#ifdef USE_URMA_MOCK
+    return true;
+#else
+    return FLAGS_urma_wr_numa_drv_ext;
+#endif
 }
 
 int64_t GetTraceOffsetUs(uint64_t timestampUs, uint64_t postUs)
@@ -2625,7 +2614,7 @@ static urma_status_t PostJettyRw(const std::shared_ptr<UrmaJetty> &jetty, urma_o
         dst = { .sge = &remoteSge, .num_sge = 1 };
     }
 
-    const bool effectiveNumaExt = useNumaAffinity && !UrmaExperimentDisableNumaExt();
+    const bool effectiveNumaExt = useNumaAffinity && UrmaWrNumaDrvExtEnabled();
     bondp_jfs_wr_t bondp_wr{};
     urma_jfs_wr_t *base = &bondp_wr.base;
     base->opcode = opcode;
@@ -3390,7 +3379,7 @@ Status UrmaManager::CreateGatherWriteEvent(
     if (firstPost) {
         context.logicalWriteCandidateChipId = numaConfig.candidateChipId;
     }
-    const bool effectiveNumaExt = numaConfig.enabled && !UrmaExperimentDisableNumaExt();
+    const bool effectiveNumaExt = numaConfig.enabled && UrmaWrNumaDrvExtEnabled();
     flag.bs.has_drv_ext = effectiveNumaExt ? 1 : 0;
     urma_rw_wr_t rw = { .src = srcSg, .dst = dstSg, .target_hint = 0, .notify_data = 0 };
     const uint64_t requestId = GenerateReqId();

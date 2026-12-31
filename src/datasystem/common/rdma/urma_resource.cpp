@@ -23,7 +23,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <cstdlib>
 #include <iterator>
 #include <sstream>
 #include <utility>
@@ -64,21 +63,6 @@ constexpr const char *URMA_ERROR_SUGGEST = "check URMA";
 uint32_t GetEffectiveSendLaneCountPerPeer()
 {
     return std::min(FLAGS_urma_send_lane_count_per_peer, FLAGS_urma_send_jetty_lane_pool_size);
-}
-
-uint32_t GetUrmaExperimentEnv(const char *name, uint32_t defaultValue)
-{
-    const char *value = std::getenv(name);
-    if (value == nullptr || *value == '\0') {
-        return defaultValue;
-    }
-    char *end = nullptr;
-    const auto parsed = std::strtoul(value, &end, 10);
-    if (end == value || *end != '\0') {
-        LOG(WARNING) << "[URMA_EXP] invalid " << name << "=" << value << ", using default " << defaultValue;
-        return defaultValue;
-    }
-    return static_cast<uint32_t>(parsed);
 }
 
 /** @brief Log peer slot acquisition details using the configured slow-log threshold. */
@@ -322,12 +306,6 @@ Status UrmaJfc::Create(urma_context_t *context, const urma_device_attr_t &device
     urma_jfc_cfg_t jfcConfig{};
     jfcConfig.depth = deviceAttr.dev_cap.max_jfc_depth;
     jfcConfig.flag.value = 0;
-#ifndef USE_URMA_MOCK
-    if (GetUrmaExperimentEnv("DS_URMA_EXP_LOCK_FREE", 0) != 0) {
-        jfcConfig.flag.bs.lock_free = 1;
-        LOG_EVERY_T(INFO, 1) << "[URMA_EXP] jfc lock_free=1";
-    }
-#endif
     jfcConfig.jfce = jfce;
     jfcConfig.user_ctx = 0;
     jfcConfig.ceqn = 0;
@@ -452,23 +430,11 @@ Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::share
     jfsConfig.max_sge = maxSge;
     jfsConfig.max_inline_data = 0;
     jfsConfig.rnr_retry = URMA_TYPICAL_RNR_RETRY;
-    const auto expErrTimeout = GetUrmaExperimentEnv("DS_URMA_EXP_ERR_TIMEOUT", 0);
-    const auto expMultiPath = GetUrmaExperimentEnv("DS_URMA_EXP_MULTI_PATH", 1);
-    const auto expLockFree = GetUrmaExperimentEnv("DS_URMA_EXP_LOCK_FREE", 0);
-    jfsConfig.err_timeout = static_cast<int>(expErrTimeout);
+    jfsConfig.err_timeout = 0;
     jfsConfig.jfc = resource.GetJfc();
     jfsConfig.user_ctx = 0;
     jfsConfig.flag.value = 0;
-    jfsConfig.flag.bs.multi_path = expMultiPath != 0 ? 1 : 0;
-#ifndef USE_URMA_MOCK
-    if (expLockFree != 0) {
-        jfsConfig.flag.bs.lock_free = 1;
-    }
-#endif
-    if (expMultiPath != 1 || expErrTimeout != 0 || expLockFree != 0) {
-        LOG_EVERY_T(INFO, 1) << "[URMA_EXP] jfs multi_path=" << (expMultiPath != 0 ? 1 : 0)
-                            << ", err_timeout=" << expErrTimeout << ", lock_free=" << (expLockFree != 0 ? 1 : 0);
-    }
+    jfsConfig.flag.bs.multi_path = 1;
 
     urma_jetty_cfg_t jettyConfig{};
     jettyConfig.flag.value = 0;

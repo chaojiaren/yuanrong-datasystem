@@ -100,6 +100,9 @@ DS_DEFINE_string(shared_memory_distribution_policy, "interleave_all_numa",
                  "'none', 'interleave_all_numa', 'interleave_affinity_numa'.");
 DS_DEFINE_bool(urma_event_mode, GetBoolFromEnv("DATASYSTEM_CLIENT_URMA_EVENT_MODE", false),
                "Use URMA completion notifications instead of polling sleeps; restart required.");
+DS_DEFINE_bool(urma_wr_numa_drv_ext, GetBoolFromEnv("DATASYSTEM_URMA_WR_NUMA_EXT", false),
+               "Send URMA WR NUMA driver extension fields (has_drv_ext and src/dst chip id). Disabled by default "
+               "because current UMDK bonding runtimes time out such WRs with ACK timeout.");
 DS_DEFINE_bool(enable_urma_perf, false, "Enable performance logging for URMA operations");
 DS_DEFINE_string(ascend_transfer_type, "ROCE", "Ascend transfer backend: ROCE, HccsFabricMem or HccsBufferPool.");
 DS_DEFINE_string(ascend_device_ids, "", "Worker logical Ascend device IDs in endpoint selection order.");
