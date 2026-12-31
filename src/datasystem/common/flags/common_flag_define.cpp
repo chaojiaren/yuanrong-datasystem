@@ -104,6 +104,9 @@ DS_DEFINE_bool(urma_wr_numa_drv_ext, GetBoolFromEnv("DATASYSTEM_URMA_WR_NUMA_EXT
                "Send URMA WR NUMA driver extension fields (has_drv_ext and src/dst chip id). Disabled by default "
                "because current UMDK bonding runtimes time out such WRs with ACK timeout.");
 DS_DEFINE_bool(enable_urma_perf, false, "Enable performance logging for URMA operations");
+DS_DEFINE_uint32(native_read_pool_mb, 0, "Native READ pin limit per worker in MiB. Zero disables.");
+DS_DEFINE_bool(native_read_trusted_client, false, "Allow direct reads only on an isolated trusted UB fabric.");
+DS_DEFINE_bool(native_read_offline_recovery, false, "Trusted offline recovery after external DMA fencing.");
 DS_DEFINE_string(ascend_transfer_type, "ROCE", "Ascend transfer backend: ROCE, HccsFabricMem or HccsBufferPool.");
 DS_DEFINE_string(ascend_device_ids, "", "Worker logical Ascend device IDs in endpoint selection order.");
 DS_DEFINE_string(ascend_hccs_buffer_pool, "0:0",

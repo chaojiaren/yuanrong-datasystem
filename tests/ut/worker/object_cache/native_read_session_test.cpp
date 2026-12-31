@@ -1,0 +1,845 @@
+/**
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <future>
+#include <thread>
+#include <gtest/gtest.h>
+#include "datasystem/common/object_cache/native_read.h"
+#include "datasystem/common/object_cache/native_row_plan.h"
+
+namespace datasystem {
+namespace object_cache {
+namespace native_read {
+namespace {
+struct Part {
+    std::string key;
+    uint64_t offset;
+    uint64_t length;
+};
+
+TEST(NativeGrantSets, CommitRollbackRemovesOnlyNewReservations)
+{
+    GrantSets grants;
+    grants.Add("handoff", { "shared" });
+    grants.Add("commit", { "shared", "kept", "failed" });
+    EXPECT_TRUE(grants.Contains("commit", "shared"));
+    grants.Remove("commit", "shared");
+    EXPECT_FALSE(grants.Contains("commit", "shared"));
+    EXPECT_TRUE(grants.Held("shared"));
+    grants.Remove("commit", "failed");
+    grants.Remove("commit", "failed");
+    EXPECT_EQ(grants.Keys(), 2U);
+    EXPECT_EQ(grants.LastHolders("commit"), std::vector<std::string>{ "kept" });
+    grants.Remove("commit", "kept");
+    EXPECT_EQ(grants.Count(), 1U);
+    EXPECT_TRUE(grants.Contains("handoff", "shared"));
+}
+
+class NativeReadSessionTest : public testing::Test {
+protected:
+    void SetUp() override
+    {
+        auto &grant = session.bindings["x"];
+        grant.set_version(17);
+        grant.set_size(37440);
+        grant.set_instance_id("B");
+        auto *remote = grant.mutable_urma_info();
+        remote->set_seg_va(0x10000);
+        remote->set_seg_data_offset(256);
+        remote->mutable_request_address()->set_host("host");
+        remote->mutable_request_address()->set_port(1);
+    }
+
+    Status Run(uint64_t capacity = 584)
+    {
+        auto post = [&](const std::vector<NativeReadSpan> &spans, NativeReadStats &stats) {
+            ++calls;
+            EXPECT_EQ(spans.size(), 2);
+            EXPECT_EQ(spans[0].remote.seg_data_offset(), 256);
+            EXPECT_EQ(spans[0].offset, 1152);
+            EXPECT_EQ(spans[1].offset, 36880);
+            EXPECT_EQ(spans[1].instanceId, "B");
+            EXPECT_EQ(&spans[0].remote, &session.bindings.at("x").urma_info());
+            EXPECT_EQ(&spans[1].instanceId, &session.bindings.at("x").instance_id());
+            stats.completionGroups = 1;
+            stats.dstSges = 2;
+            stats.postNs = 10;
+            stats.waitNs = 90;
+            stats.bytes = 584;
+            stats.wrs = 2;
+            stats.completed = complete;
+            stats.drained = drained;
+            return fail ? Status(K_RUNTIME_ERROR, "failed submit") : Status::OK();
+        };
+        return Execute(session, rows, [](const Part &part) -> const std::string & { return part.key; },
+                       [](const Part &part) { return part.offset; }, [](const Part &part) { return part.length; },
+                       capacity, slot, output, post);
+    }
+
+    Session session;
+    std::vector<Part> rows{ { "x", 1152, 576 }, { "x", 36880, 8 } };
+    std::shared_ptr<int> slot = std::make_shared<int>(1);
+    NativeReadReplyPb output;
+    int calls = 0;
+    bool fail = false;
+    bool drained = true;
+    unsigned complete = 2;
+};
+
+TEST_F(NativeReadSessionTest, CompactPlanProxyWireAndDirectAuthorization)
+{
+    native_rows::Plan plan;
+    plan.keys = { "x" };
+    plan.ranges = { { 0, 1152, 576 }, { 0, 36880, 8 } };
+    plan.size = 584;
+    plan.sizes = { 584 };
+    ASSERT_TRUE(native_rows::ValidReadPlan(plan));
+    GetReqPb wire;
+    native_rows::AppendIntervals(plan, wire);
+    GetReqPb decoded;
+    ASSERT_TRUE(decoded.ParseFromString(wire.SerializeAsString()));
+    ASSERT_EQ(decoded.object_keys_size(), 1);
+    ASSERT_EQ(decoded.read_interval_counts_size(), 1);
+    ASSERT_EQ(decoded.read_offset_list_size(), 2);
+    ASSERT_EQ(decoded.read_size_list_size(), 2);
+    EXPECT_EQ(decoded.object_keys(0), "x");
+    EXPECT_EQ(decoded.read_interval_counts(0), 2);
+    auto post = [&](const std::vector<NativeReadSpan> &spans, NativeReadStats &stats) {
+        ++calls;
+        EXPECT_EQ(spans.size(), 2U);
+        for (size_t i = 0; i < spans.size(); ++i) {
+            EXPECT_EQ(spans[i].offset, decoded.read_offset_list(i));
+            EXPECT_EQ(spans[i].length, decoded.read_size_list(i));
+            EXPECT_EQ(spans[i].instanceId, "B");
+        }
+        stats.drained = true;
+        stats.bytes = plan.size;
+        stats.wrs = stats.completed = spans.size();
+        return Status::OK();
+    };
+    auto read = [&]() {
+        return Execute(session, plan.ranges, [&](const auto &p) -> const auto & { return plan.keys.at(p.key); },
+                       [](const auto &p) { return p.offset; }, [](const auto &p) { return p.length; },
+                       plan.size, slot, output, post);
+    };
+    ASSERT_TRUE(read().IsOk());
+    session.bindings.at("x").set_size(36887);
+    EXPECT_TRUE(read().IsError());
+    session.bindings.clear();
+    EXPECT_TRUE(read().IsError());
+    EXPECT_EQ(calls, 1U);
+}
+
+TEST_F(NativeReadSessionTest, TraceRequiresTwoSuccessfulSubmissionsToOneSession)
+{
+    auto invoke = [&](uint64_t post, bool ok, NativeReadReplyPb &reply) {
+        auto submit = [&](const auto &, NativeReadStats &stats) {
+            stats.posts = 1;
+            stats.bytes = 584;
+            stats.wrs = stats.completed = 2;
+            stats.trace = std::make_shared<urma_read::BatchTrace>();
+            stats.trace->chains = stats.trace->waitPending = 1;
+            stats.trace->pendingNs = 80;
+            stats.trace->notifyToReturnNs = 10;
+            stats.trace->prepareNs = 1;
+            stats.trace->eventBuildNs = 2;
+            stats.trace->groupWaitNs = 3;
+            stats.trace->eventReapNs = 4;
+            stats.trace->postCpuNs = 5;
+            stats.trace->waitCpuNs = 6;
+            stats.trace->eventBlocks = 7;
+            stats.trace->eventEntries = 8;
+            stats.trace->wrMetricSamples = 9;
+            stats.trace->eventAllocNs = 10;
+            stats.trace->eventIndexNs = 11;
+            stats.trace->intervals.values[0] = { post, post + 20 };
+            stats.trace->intervals.count = 1;
+            return ok ? Status::OK() : Status(K_RUNTIME_ERROR, "failed");
+        };
+        return Execute(session, rows, [](const Part &p) -> const std::string & { return p.key; },
+                       [](const Part &p) { return p.offset; }, [](const Part &p) { return p.length; },
+                       584, slot, reply, submit);
+    };
+    NativeReadReplyPb failed;
+    ASSERT_TRUE(invoke(30, false, failed).IsError());
+    EXPECT_FALSE(session.traceHistory);
+    EXPECT_EQ(failed.trace_batches(), 0U);
+    NativeReadReplyPb first;
+    ASSERT_TRUE(invoke(35, true, first).IsOk());
+    EXPECT_EQ(first.trace_overlap_batches(), 0U);
+    NativeReadReplyPb second;
+    ASSERT_TRUE(invoke(25, true, second).IsOk());
+    EXPECT_EQ(second.trace_overlap_batches(), 1U);
+    EXPECT_EQ(second.trace_overlap_ns(), 10U);
+    MergeSchedule(first, output);
+    MergeSchedule(second, output);
+    NativeReadReplyPb wire;
+    ASSERT_TRUE(wire.ParseFromString(output.SerializeAsString()));
+    session.Record(wire);
+    EXPECT_EQ(session.counters.at("trace_batches"), 2U);
+    EXPECT_EQ(session.counters.at("trace_chains"), 2U);
+    EXPECT_EQ(session.counters.at("trace_windows"), 2U);
+    EXPECT_EQ(session.counters.at("trace_overlap_batches"), 1U);
+    EXPECT_EQ(session.counters.at("trace_overlap_ns"), 10U);
+    EXPECT_EQ(session.counters.at("trace_pending_ns"), 160U);
+    EXPECT_EQ(session.counters.at("trace_notify_to_return_ns"), 20U);
+    EXPECT_EQ(session.counters.at("trace_prepare_ns"), 2U);
+    EXPECT_EQ(session.counters.at("trace_event_build_ns"), 4U);
+    EXPECT_EQ(session.counters.at("trace_group_wait_ns"), 6U);
+    EXPECT_EQ(session.counters.at("trace_event_reap_ns"), 8U);
+    EXPECT_EQ(session.counters.at("trace_post_cpu_ns"), 10U);
+    EXPECT_EQ(session.counters.at("trace_wait_cpu_ns"), 12U);
+    EXPECT_EQ(session.counters.at("trace_event_blocks"), 14U);
+    EXPECT_EQ(session.counters.at("trace_event_entries"), 16U);
+    EXPECT_EQ(session.counters.at("trace_wr_metric_samples"), 18U);
+    EXPECT_EQ(session.counters.at("trace_event_alloc_ns"), 20U);
+    EXPECT_EQ(session.counters.at("trace_event_index_ns"), 22U);
+    session.ClearBindings();
+    EXPECT_FALSE(session.traceHistory);
+}
+
+TEST_F(NativeReadSessionTest, TraceInactiveLeavesNoHistoryOrWireCounters)
+{
+    ASSERT_TRUE(Run().IsOk());
+    EXPECT_FALSE(session.traceHistory);
+    EXPECT_EQ(output.trace_batches(), 0U);
+    session.Record(output);
+    EXPECT_EQ(session.counters.count("trace_batches"), 0U);
+}
+
+TEST_F(NativeReadSessionTest, AdaptiveScheduleMergesPeerCountsAndKeepsPeaks)
+{
+    NativeReadStats stats;
+    stats.autoBatches = 1;
+    stats.autoPipelined = 1;
+    stats.selectedDepth = 3;
+    stats.peakChains = 3;
+    stats.activeReads = 2;
+    stats.creditStalls = 1;
+    NativeReadReplyPb part;
+    RecordSchedule(stats, part);
+    MergeSchedule(part, output);
+    stats.selectedDepth = 1;
+    stats.autoPipelined = 0;
+    stats.autoStriped = 1;
+    stats.peakChains = 2;
+    stats.activeReads = 4;
+    RecordSchedule(stats, part);
+    MergeSchedule(part, output);
+    MergeSchedule(NativeReadReplyPb{}, output);
+    session.Record(output);
+    session.Record(part);
+    EXPECT_EQ(session.counters.at("auto_batches"), 3U);
+    EXPECT_EQ(session.counters.at("auto_depth_1"), 2U);
+    EXPECT_EQ(session.counters.at("auto_depth_3"), 1U);
+    EXPECT_EQ(session.counters.at("auto_depth_4"), 0U);
+    EXPECT_EQ(session.counters.at("auto_pipelined"), 1U);
+    EXPECT_EQ(session.counters.at("auto_striped"), 2U);
+    EXPECT_EQ(session.counters.at("credit_stalls"), 3U);
+    EXPECT_EQ(session.counters.at("peak_chains"), 3U);
+    EXPECT_EQ(session.counters.at("peak_active_reads"), 4U);
+}
+
+TEST(NativeReadProfile, DisjointClientClocksAndSuccessfulBatchesOnly)
+{
+    using Profile = ClientReadProfile;
+    using Ns = std::chrono::nanoseconds;
+    Profile profile;
+    std::unordered_map<std::string, uint64_t> results{ { "read_ns", 123 } };
+    Profile::Sample failed;
+    failed.Mark(Profile::BUILD, failed.previous + Ns(500));
+    profile.Snapshot(results);
+    EXPECT_EQ(results.size(), 1u);
+
+    Profile::Sample proxy;
+    proxy.Mark(Profile::BUILD, proxy.previous + Ns(10));
+    proxy.Mark(Profile::ADMIT, proxy.previous + Ns(20));
+    proxy.Mark(Profile::CAPACITY, proxy.previous + Ns(30));
+    proxy.Mark(Profile::PROXY_RPC, proxy.previous + Ns(40));
+    proxy.Mark(Profile::PROXY_MAP, proxy.previous + Ns(50));
+    proxy.Mark(Profile::FINISH, proxy.previous + Ns(60));
+    profile.Record(proxy);
+    profile.Snapshot(results);
+    EXPECT_EQ(results.at("profile_batches"), 1u);
+    EXPECT_EQ(results.at("client_total_ns"), 210u);
+    EXPECT_EQ(results.at("client_direct_execute_ns"), 0u);
+
+    Profile::Sample direct;
+    direct.Mark(Profile::BUILD, direct.previous + Ns(1));
+    direct.Mark(Profile::ADMIT, direct.previous + Ns(2));
+    direct.Mark(Profile::CAPACITY, direct.previous + Ns(3));
+    direct.Mark(Profile::DIRECT_LOOKUP, direct.previous + Ns(4));
+    direct.Mark(Profile::DIRECT_ALLOC, direct.previous + Ns(5));
+    direct.Mark(Profile::DIRECT_EXECUTE, direct.previous + Ns(6));
+    direct.Mark(Profile::FINISH, direct.previous + Ns(7));
+    profile.Record(direct);
+    profile.Snapshot(results);
+    EXPECT_EQ(results.at("profile_batches"), 2u);
+    EXPECT_EQ(results.at("client_total_ns"), 238u);
+    EXPECT_EQ(results.at("client_build_ns"), 11u);
+    EXPECT_EQ(results.at("client_admit_ns"), 22u);
+    EXPECT_EQ(results.at("client_capacity_ns"), 33u);
+    EXPECT_EQ(results.at("client_proxy_rpc_ns"), 40u);
+    EXPECT_EQ(results.at("client_proxy_map_ns"), 50u);
+    EXPECT_EQ(results.at("client_direct_lookup_ns"), 4u);
+    EXPECT_EQ(results.at("client_direct_alloc_ns"), 5u);
+    EXPECT_EQ(results.at("client_direct_execute_ns"), 6u);
+    EXPECT_EQ(results.at("client_finish_ns"), 67u);
+    EXPECT_EQ(results.at("read_ns"), 123u);
+}
+
+TEST_F(NativeReadSessionTest, OrderedControlFencesOutOfOrderResidentReads)
+{
+    EXPECT_EQ(ReadConcurrency(1), 1u);
+    EXPECT_EQ(ReadConcurrency(3), 1u);
+    EXPECT_EQ(ReadConcurrency(16), 1u);
+    EXPECT_EQ(ReadConcurrency(8), 8u);
+    ASSERT_TRUE(session.AdvanceProxy(5, Op::PREPARE, false));
+    ASSERT_TRUE(session.AdvanceProxy(8, Op::READ, true));
+    EXPECT_TRUE(session.AdvanceProxy(6, Op::READ, true));
+    EXPECT_FALSE(session.AdvanceProxy(7, Op::READ, false));
+    EXPECT_EQ(session.inbound.sequence, 8u);
+    EXPECT_FALSE(session.AdvanceProxy(5, Op::READ, true));
+    ASSERT_TRUE(session.AdvanceProxy(9, Op::TRIM, false));
+    ASSERT_TRUE(session.AdvanceProxy(11, Op::READ, true));
+    EXPECT_FALSE(session.AdvanceProxy(7, Op::READ, true));
+    ASSERT_TRUE(session.AdvanceProxy(12, Op::CLEAR_PROXY, false));
+    session.ClearBindings();
+    ASSERT_TRUE(session.AdvanceProxy(14, Op::READ, false));
+    ASSERT_TRUE(session.AdvanceProxy(16, Op::READ, true));
+    EXPECT_FALSE(session.AdvanceProxy(11, Op::READ, true));
+    EXPECT_FALSE(session.AdvanceProxy(13, Op::READ, true));
+    ASSERT_TRUE(session.AdvanceProxy(17, Op::CLOSE, false));
+    EXPECT_FALSE(session.AdvanceProxy(15, Op::READ, true));
+    EXPECT_FALSE(session.AdvanceProxy(18, Op::READ, true));
+}
+
+bool WaitForBlocked(Session &state, size_t waiters)
+{
+    const auto end = Clock::now() + std::chrono::seconds(3);
+    do {
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (state.waiters >= waiters) {
+                return true;
+            }
+        }
+        std::this_thread::yield();
+    } while (Clock::now() < end);
+    return false;
+}
+
+TEST_F(NativeReadSessionTest, ProxyReadersOverlapAndTrimDrainsBeforeRebinding)
+{
+    session.mode = "worker";
+    session.proxyKeys.emplace("x");
+    std::vector<std::string> keys{ "x" };
+    std::promise<void> firstReady, secondReady, release;
+    auto end = release.get_future().share();
+    auto read = [&](std::promise<void> &ready) {
+        SessionAccess guard(session, &keys, 2);
+        EXPECT_TRUE(guard.Concurrent());
+        SessionAccess::Io io(&guard);
+        ready.set_value();
+        EXPECT_EQ(end.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    };
+    auto first = std::async(std::launch::async, read, std::ref(firstReady));
+    auto second = std::async(std::launch::async, read, std::ref(secondReady));
+    EXPECT_EQ(firstReady.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_EQ(secondReady.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    auto queued = std::async(std::launch::async, [&] {
+        SessionAccess guard(session, &keys, 2);
+        return !guard.Concurrent() && !session.Has("x");
+    });
+    EXPECT_TRUE(WaitForBlocked(session, 1));
+    auto trim = std::async(std::launch::async, [&] {
+        SessionAccess exclusive(session);
+        EXPECT_EQ(session.inflight, 0u);
+        session.proxyKeys.erase("x");
+    });
+    EXPECT_TRUE(WaitForBlocked(session, 2));
+    release.set_value();
+    first.get();
+    second.get();
+    trim.get();
+    EXPECT_TRUE(queued.get());
+    EXPECT_EQ(session.peakInflight, 2u);
+    EXPECT_EQ(session.inflight, 0u);
+    EXPECT_EQ(session.hotBatches, 2u);
+    EXPECT_GE(session.queueWaits, 1u);
+    EXPECT_GT(session.queueWaitNs, 0u);
+}
+
+TEST_F(NativeReadSessionTest, SimultaneousUndrainedReadsRetainBothDestinations)
+{
+    std::vector<std::string> keys{ "x" };
+    std::promise<void> started, second;
+    auto posted = second.get_future().share();
+    auto issue = [&](bool slow) {
+        NativeReadReplyPb reply;
+        auto target = std::make_shared<int>(slow ? 1 : 2);
+        auto submit = [&](const auto &spans, NativeReadStats &stats) {
+            EXPECT_EQ(spans[0].remote.seg_data_offset(), 256);
+            if (slow) {
+                started.set_value();
+                EXPECT_EQ(posted.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+            }
+            stats.drained = false;
+            return Status(K_RUNTIME_ERROR, "lost completion");
+        };
+        SessionAccess guard(session, &keys, 2);
+        auto rc = Execute(session, rows, [](const Part &p) -> const std::string & { return p.key; },
+                          [](const Part &p) { return p.offset; }, [](const Part &p) { return p.length; },
+                          584, target, reply, submit, &guard);
+        EXPECT_TRUE(rc.IsError());
+        EXPECT_EQ(reply.bytes(), 0u);
+        if (!slow) {
+            second.set_value();
+        }
+    };
+    auto first = std::async(std::launch::async, issue, true);
+    EXPECT_EQ(started.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    issue(false);
+    first.get();
+    ASSERT_TRUE(session.quarantine);
+    ASSERT_EQ(session.additionalCount, 1u);
+    EXPECT_EQ(*static_cast<int *>(session.quarantine.get()), 2);
+    EXPECT_EQ(*static_cast<int *>(session.additionalHolds[0].get()), 1);
+    EXPECT_TRUE(Run().IsError());
+    EXPECT_EQ(calls, 0);
+    session.quarantine.reset();
+    session.additionalHolds[0].reset();
+}
+
+TEST_F(NativeReadSessionTest, UnknownAndMixedKeysCannotBorrowGrantTable)
+{
+    std::vector<std::string> bound{ "x" }, mixed{ "x", "y" };
+    {
+        SessionAccess guard(session, &mixed, 4);
+        EXPECT_FALSE(guard.Concurrent());
+    }
+    {
+        SessionAccess guard(session, &bound, 1);
+        EXPECT_FALSE(guard.Concurrent());
+    }
+    {
+        SessionAccess guard(session, &bound, 4);
+        EXPECT_TRUE(guard.Concurrent());
+    }
+    session.closed = true;
+    SessionAccess guard(session, &bound, 4);
+    EXPECT_FALSE(guard.Concurrent());
+}
+
+TEST_F(NativeReadSessionTest, BoundToOriginalRegistration)
+{
+    EXPECT_FALSE(session.MatchRegistration("", "tenant"));
+    EXPECT_TRUE(session.MatchRegistration("id", "tenant"));
+    EXPECT_TRUE(session.MatchRegistration("id", "tenant"));
+    EXPECT_FALSE(session.MatchRegistration("id", "other"));
+    EXPECT_FALSE(session.MatchRegistration("next", "tenant"));
+    session.Reset();
+    EXPECT_TRUE(session.MatchRegistration("next", "tenant"));
+}
+
+TEST_F(NativeReadSessionTest, ShortReadAfterShmLockHeader)
+{
+    GetRspPb::ObjectInfoPb view;
+    view.set_shm_id("slot");
+    view.set_offset(32);
+    view.set_metadata_size(128);
+    view.set_data_size(1);
+    view.set_mmap_size(161);
+    EXPECT_TRUE(ValidShmWindow(view, 1));
+    view.set_mmap_size(160);
+    EXPECT_FALSE(ValidShmWindow(view, 1));
+    view.set_metadata_size(INT64_MAX);
+    EXPECT_FALSE(ValidShmWindow(view, 1));
+    view.set_metadata_size(-1);
+    EXPECT_FALSE(ValidShmWindow(view, 1));
+    view.set_metadata_size(0);
+    EXPECT_TRUE(ValidShmWindow(view, 1));
+    EXPECT_FALSE(ValidShmWindow(view, 2));
+}
+
+TEST_F(NativeReadSessionTest, BoundedBindingWindow)
+{
+    NativeReadReplyPb stats;
+    stats.set_binds(5);
+    session.mode = "worker";
+    session.proxyKeys = { "a", "b", "c", "d", "e" };
+    session.Record(stats);
+    EXPECT_FALSE(session.Rotate(3, 8));
+    EXPECT_TRUE(session.Rotate(4, 8));
+    session.Reset();
+    EXPECT_FALSE(session.Rotate(4, 8));
+    EXPECT_EQ(session.counters.at("peak_keys"), 5);
+}
+
+TEST_F(NativeReadSessionTest, ExactReadAndReuse)
+{
+    ASSERT_TRUE(CheckGrant(session.bindings.at("x")).IsOk());
+    ASSERT_TRUE(Run().IsOk());
+    ASSERT_TRUE(Run().IsOk());
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(output.bytes(), 584);
+    session.Record(output);
+    EXPECT_EQ(session.counters.at("intervals"), 2u);
+    EXPECT_EQ(session.counters.at("completion_groups"), 1u);
+    EXPECT_EQ(session.counters.at("dst_sges"), 2u);
+    EXPECT_EQ(session.counters.at("post_ns"), 10u);
+    EXPECT_EQ(session.counters.at("wait_ns"), 90u);
+    EXPECT_FALSE(session.quarantine);
+    session.Reset();
+    EXPECT_TRUE(Run().IsError());
+    EXPECT_EQ(calls, 2);
+}
+
+TEST_F(NativeReadSessionTest, RejectBeforeSubmit)
+{
+    EXPECT_TRUE(Run(585).IsError());
+    EXPECT_TRUE(Run(583).IsError());
+    rows.back().offset = 37439;
+    EXPECT_TRUE(Run().IsError());
+    rows.back().offset = UINT64_MAX;
+    EXPECT_TRUE(Run().IsError());
+    session.bindings.at("x").clear_instance_id();
+    EXPECT_TRUE(CheckGrant(session.bindings.at("x")).IsError());
+    EXPECT_EQ(calls, 0);
+}
+
+TEST_F(NativeReadSessionTest, UnknownCompletionFencesReentry)
+{
+    drained = false;
+    fail = true;
+    complete = 1;
+    ASSERT_TRUE(Run().IsError());
+    EXPECT_EQ(output.bytes(), 0);
+    EXPECT_EQ(session.quarantine.get(), slot.get());
+    EXPECT_TRUE(Run().IsError());
+    EXPECT_EQ(calls, 1);
+    session.quarantine.reset();  // Simulate a device drain.
+}
+
+TEST_F(NativeReadSessionTest, DrainedErrorNeverPublishesShortResult)
+{
+    complete = 1;
+    EXPECT_TRUE(Run().IsError());
+    EXPECT_EQ(output.bytes(), 0);
+    EXPECT_FALSE(session.quarantine);
+    complete = 2;
+    fail = true;
+    EXPECT_TRUE(Run().IsError());
+    EXPECT_EQ(output.bytes(), 0);
+}
+
+TEST_F(NativeReadSessionTest, GrantGroupsShareAndIncrementallyRetire)
+{
+    auto &owners = session.grants;
+    owners.Add("d1", { "x", "x", "a" });
+    owners.Add("d2", { "x", "b" });
+    owners.Add("d1", { "a" });
+    EXPECT_EQ(owners.Count(), 2u);
+    EXPECT_EQ(owners.Keys(), 3u);
+    EXPECT_EQ(owners.LastHolders("d1"), std::vector<std::string>{ "a" });
+    EXPECT_EQ(owners.LastHolders("d2"), std::vector<std::string>{ "b" });
+    // A missing DROP reply leaves the membership intact for retry.
+    EXPECT_EQ(owners.LastHolders("d1"), std::vector<std::string>{ "a" });
+    owners.Forget("d1");
+    owners.Forget("d1");
+    EXPECT_FALSE(owners.Held("a"));
+    EXPECT_TRUE(owners.Held("x"));
+    EXPECT_EQ(owners.LastHolders("d2").size(), 2u);
+    owners.Forget("d2");
+    EXPECT_EQ(owners.Count(), 0u);
+    EXPECT_EQ(owners.Keys(), 0u);
+}
+
+TEST_F(NativeReadSessionTest, GrantControlFencesDelayedCompletionAndClose)
+{
+    GrantFence fence;
+    EXPECT_FALSE(fence.Advance(0, Op::BIND));
+    ASSERT_TRUE(fence.Advance(1, Op::BIND));
+    ASSERT_TRUE(fence.Advance(2, Op::DROP));
+    EXPECT_FALSE(fence.Advance(1, Op::BIND));
+    EXPECT_FALSE(fence.Advance(2, Op::BIND));
+    EXPECT_TRUE(fence.Advance(2, Op::DROP));
+    EXPECT_TRUE(fence.Advance(3, Op::BIND));
+    EXPECT_TRUE(fence.Advance(4, Op::RELEASE));
+    EXPECT_FALSE(fence.Advance(5, Op::BIND));
+    EXPECT_TRUE(fence.Advance(6, Op::RELEASE));
+    EXPECT_TRUE(session.inbound.Advance(1, Op::PREPARE));
+    EXPECT_TRUE(session.inbound.Advance(3, Op::TRIM));
+    EXPECT_FALSE(session.inbound.Advance(2, Op::READ));
+    EXPECT_TRUE(session.inbound.Advance(4, Op::CLOSE));
+    EXPECT_FALSE(session.inbound.Advance(5, Op::READ));
+}
+
+TEST_F(NativeReadSessionTest, GrantControlPreservesRegistrationAndCounters)
+{
+    session.mode = "client";
+    session.grants.Add("held", { "x" });
+    ASSERT_TRUE(session.Has("x"));
+    session.UpdateGauge();
+    EXPECT_EQ(session.counters.at("held_keys"), 1u);
+    EXPECT_EQ(session.counters.at("grant_sets"), 1u);
+    EXPECT_EQ(session.counters.at("resident_keys"), 1u);
+    auto seq = session.NextSequence();
+    session.Reset();
+    EXPECT_GT(session.NextSequence(), seq);
+    EXPECT_EQ(session.counters.at("held_keys"), 0u);
+    EXPECT_EQ(session.counters.at("grant_sets"), 0u);
+    EXPECT_EQ(session.counters.at("resident_keys"), 0u);
+    session.mode = "worker";
+    session.proxyKeys.insert("z");
+    session.UpdateGauge();
+    EXPECT_TRUE(session.Has("z"));
+    EXPECT_EQ(session.residentKeys, 1u);
+}
+
+TEST_F(NativeReadSessionTest, UnacknowledgedDropIsNotReadableAndRetryIsIdempotent)
+{
+    for (auto mode : { "worker", "client" }) {
+        session.Reset();
+        session.mode = mode;
+        if (session.mode == "worker") {
+            session.proxyKeys.insert("k");
+        } else {
+            session.bindings["k"].set_size(64);
+        }
+        session.grants.Add("owner", { "k" });
+        session.UpdateGauge();
+        ASSERT_EQ(session.counters.at("resident_keys"), 1u);
+        session.Invalidate({ "k" });
+        EXPECT_FALSE(session.Has("k"));
+        EXPECT_EQ(session.counters.at("resident_keys"), 0u);
+        EXPECT_EQ(session.counters.at("pending_drops"), 1u);
+        ASSERT_EQ(session.grants.LastHolders("owner").size(), 1u);
+        session.Invalidate({ "k" });
+        session.ConfirmDrop({ "k" });
+        session.grants.Forget("owner");
+        session.UpdateGauge();
+        EXPECT_EQ(session.counters.at("held_keys"), 0u);
+        EXPECT_EQ(session.counters.at("pending_drops"), 0u);
+        EXPECT_EQ(session.counters.at("resident_keys"), 0u);
+    }
+}
+
+TEST_F(NativeReadSessionTest, BatchGrantRetiresOnlySelectedLastReferences)
+{
+    auto &grants = session.grants;
+    grants.Add("batch", { "a", "b", "c" });
+    grants.Add("shared", { "b" });
+    const auto drop = grants.LastHolders("batch", { "a", "b", "missing" });
+    ASSERT_EQ(drop.size(), 1u);
+    EXPECT_EQ(drop.front(), "a");
+    grants.Remove("batch", "a");
+    grants.Remove("batch", "b");
+    EXPECT_EQ(grants.LastHolders("batch"), std::vector<std::string>{ "c" });
+    EXPECT_TRUE(grants.Held("b"));
+    EXPECT_FALSE(grants.Held("a"));
+}
+
+TEST_F(NativeReadSessionTest, SharedMembershipSurvivesGrowthAndDeletes)
+{
+    auto &sets = session.grants;
+    sets.Add("first", { "shared" });
+    for (int i = 0; i < 5000; ++i) {
+        sets.Add("other", { "shared", std::to_string(i) });
+    }
+    EXPECT_TRUE(sets.Contains("first", "shared"));
+    EXPECT_TRUE(sets.LastHolders("first").empty());
+    EXPECT_EQ(sets.Keys(), 5001U);
+    sets.Forget("other");
+    EXPECT_TRUE(sets.Sole("first"));
+    EXPECT_EQ(sets.LastHolders("first"), std::vector<std::string>{ "shared" });
+    sets.Forget("first");
+    EXPECT_EQ(sets.Keys(), 0U);
+}
+
+TEST_F(NativeReadSessionTest, LastGroupClearPreservesTransportAndRejectsStaleWork)
+{
+    session.id = "session";
+    session.mode = "client";
+    session.grants.Add("single", { "x" });
+    session.UpdateGauge();
+    ASSERT_TRUE(session.CanClear("single"));
+    EXPECT_FALSE(session.CanClear("missing"));
+    session.grants.Add("alias", { "x" });
+    EXPECT_FALSE(session.CanClear("single"));
+    session.grants.Forget("alias");
+    session.bindings["lazy"].set_size(512);
+    session.UpdateGauge();
+    EXPECT_FALSE(session.CanClear("single"));
+    session.bindings.erase("lazy");
+    session.UpdateGauge();
+    session.pendingDrops.insert("failed");
+    EXPECT_FALSE(session.CanClear("single"));
+    session.pendingDrops.clear();
+    session.quarantine = slot;
+    EXPECT_FALSE(session.CanClear("single"));
+    session.quarantine.reset();
+    ASSERT_TRUE(session.inbound.Advance(9, Op::CLEAR));
+    session.closed = true;
+    EXPECT_TRUE(Run().IsError());
+    EXPECT_EQ(calls, 0);
+    ASSERT_TRUE(session.CanClear("single"));
+    session.ClearBindings();
+    EXPECT_TRUE(session.bindings.empty());
+    EXPECT_EQ(session.id, "session");
+    EXPECT_EQ(session.grants.Keys(), 0U);
+    EXPECT_FALSE(session.inbound.Advance(8, Op::BIND));
+    EXPECT_TRUE(session.inbound.Advance(10, Op::BIND));
+    EXPECT_FALSE(session.closed);
+    EXPECT_TRUE(Run().IsError());
+    EXPECT_EQ(calls, 0);
+}
+
+TEST_F(NativeReadSessionTest, ProxyClearRetainsPeerFenceAndHandlesMixedLazySet)
+{
+    session.mode = "worker";
+    session.peers["B"] = "peer-session";
+    session.grants.Add("held", { "x" });
+    session.proxyKeys.insert("lazy");
+    session.UpdateGauge();
+    EXPECT_FALSE(session.CanClear("held"));
+    session.proxyKeys = { "x" };
+    EXPECT_TRUE(session.CanClear("held"));
+    ASSERT_TRUE(session.inbound.Advance(1, Op::CLEAR_PROXY));
+    session.ClearBindings();
+    EXPECT_EQ(session.peers.at("B"), "peer-session");
+    EXPECT_FALSE(session.Has("x"));
+    EXPECT_FALSE(session.inbound.Advance(1, Op::READ));
+    EXPECT_TRUE(session.inbound.Advance(2, Op::READ));
+}
+
+TEST_F(NativeReadSessionTest, DetachedRegistrationRejectsEvenNewerDirectOrProxyCommands)
+{
+    GrantFence fence;
+    ASSERT_TRUE(fence.Advance(7, Op::BIND));
+    fence.detached = true;
+    for (auto op : { Op::BIND, Op::RELEASE, Op::DROP, Op::CLEAR, Op::PREPARE, Op::READ, Op::CLEAR_PROXY }) {
+        EXPECT_FALSE(fence.Advance(8, op));
+    }
+    EXPECT_NE(ClientPrefix("abc") + "d", ClientPrefix("ab") + "cd");
+    EXPECT_NE(ClientPrefix("ab"), ClientPrefix("abc").substr(0, ClientPrefix("ab").size()));
+}
+
+TEST_F(NativeReadSessionTest, PrivateTicketIsBinaryAndBoundToOneRegistration)
+{
+    const std::string id(UUID_SIZE, '\0');
+    const std::string registration("r\0x", 3);
+    const auto ticket = RecoveryTicket("immutable", id, registration);
+    NativeReadRequestPb request;
+    std::string key;
+    EXPECT_FALSE(ParseRecovery("", key, request));
+    EXPECT_FALSE(ParseRecovery(RecoveryTicket("x", id, ""), key, request));
+    EXPECT_FALSE(ParseRecovery(RecoveryTicket("x", id, std::string(257, 'z')), key, request));
+    ASSERT_TRUE(ParseRecovery(ticket, key, request));
+    EXPECT_EQ(key, "immutable");
+    request.set_operation(Op::RECOVER);
+    NativeReadRequestPb restored;
+    ASSERT_TRUE(restored.ParseFromString(request.SerializeAsString()));
+    EXPECT_EQ(restored.session(), id);
+    EXPECT_EQ(restored.retired_registration(), registration);
+}
+
+TEST_F(NativeReadSessionTest, GrantControlRoundTrip)
+{
+    for (auto operation : { Op::BIND, Op::PREPARE, Op::TRIM, Op::DROP, Op::RELEASE, Op::CLOSE,
+                            Op::CLEAR, Op::CLEAR_PROXY, Op::RECOVER }) {
+        NativeReadRequestPb control;
+        control.set_operation(operation);
+        control.set_session("nonce");
+        control.set_sequence(session.NextSequence());
+        NativeReadRequestPb inbound;
+        ASSERT_TRUE(inbound.ParseFromString(control.SerializeAsString()));
+        EXPECT_EQ(inbound.operation(), operation);
+        EXPECT_EQ(inbound.sequence(), control.sequence());
+        NativeReadReplyPb reply;
+        reply.set_sequence(control.sequence());
+        NativeReadReplyPb ack;
+        ASSERT_TRUE(ack.ParseFromString(reply.SerializeAsString()));
+        EXPECT_EQ(ack.sequence(), inbound.sequence());
+        EXPECT_EQ(ack.bytes(), 0u);
+        EXPECT_EQ(ack.wrs(), 0u);
+    }
+}
+
+TEST_F(NativeReadSessionTest, GrantedSpansValidateBeforePostingAndResetAtPeerBoundary)
+{
+    GrantedSpans spans(2);
+    const auto &grant = session.bindings.at("x");
+    auto submit = [this](const auto &rows, NativeReadStats &stats) {
+        ++calls;
+        EXPECT_EQ(rows.size(), 1U);
+        EXPECT_EQ(&rows[0].remote, &session.bindings.at("x").urma_info());
+        stats.bytes = rows[0].length;
+        stats.completed = stats.wrs = 1;
+        return Status::OK();
+    };
+    EXPECT_TRUE(spans.Append(grant, 37439, 2).IsError());
+    ASSERT_TRUE(spans.Append(grant, 0, 584).IsOk());
+    EXPECT_TRUE(spans.Read(session, 583, slot, output, submit, nullptr).IsError());
+    EXPECT_EQ(calls, 0);
+    ASSERT_TRUE(spans.Read(session, 584, slot, output, submit, nullptr).IsOk());
+    spans.Reset();
+    ASSERT_TRUE(spans.Append(grant, 37432, 8).IsOk());
+    ASSERT_TRUE(spans.Read(session, 8, slot, output, submit, nullptr).IsOk());
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(output.intervals(), 1U);
+    EXPECT_EQ(output.bytes(), 8U);
+}
+
+TEST_F(NativeReadSessionTest, PlaneWireNeedsExplicitAcknowledgement)
+{
+    GetReqPb req;
+    req.mutable_native_read()->set_operation(Op::READ);
+    req.mutable_native_read()->set_c4_planes(true);
+    GetReqPb decoded;
+    ASSERT_TRUE(decoded.ParseFromString(req.SerializeAsString()));
+    EXPECT_TRUE(decoded.native_read().c4_planes());
+    GetRspPb rsp;
+    EXPECT_FALSE(rsp.native_read().c4_planes());
+    auto *summary = rsp.mutable_native_read();
+    summary->set_c4_planes(true);
+    summary->set_trace_proxy_window_ns(1234);
+    GetRspPb reply;
+    ASSERT_TRUE(reply.ParseFromString(rsp.SerializeAsString()));
+    EXPECT_TRUE(reply.native_read().c4_planes());
+    EXPECT_EQ(reply.native_read().trace_proxy_window_ns(), 1234U);
+}
+
+TEST_F(NativeReadSessionTest, NativeControlRoundTrip)
+{
+    GetReqPb req;
+    req.mutable_native_read()->set_operation(Op::BIND);
+    req.mutable_native_read()->set_session(std::string(16, 'x'));
+    GetReqPb received;
+    ASSERT_TRUE(received.ParseFromString(req.SerializeAsString()));
+    EXPECT_EQ(received.native_read().operation(), Op::BIND);
+    EXPECT_EQ(received.native_read().session(), std::string(16, 'x'));
+    GetRspPb rsp;
+    *rsp.mutable_native_read()->add_grants() = session.bindings.at("x");
+    GetRspPb parsed;
+    ASSERT_TRUE(parsed.ParseFromString(rsp.SerializeAsString()));
+    ASSERT_EQ(parsed.native_read().grants_size(), 1);
+    EXPECT_EQ(parsed.native_read().grants(0).version(), 17);
+}
+}  // namespace
+}  // namespace native_read
+}  // namespace object_cache
+}  // namespace datasystem

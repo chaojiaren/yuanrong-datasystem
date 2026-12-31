@@ -74,6 +74,9 @@ public:
 
     ~ClientInfo() = default;
 
+    void RetireNativeReads() { nativeRetired_.store(true); }
+    bool AcceptsNativeReads() const { return !nativeRetired_.load(); }
+
     /**
      * @brief Get pipeline h2d device id
      * @return device id.
@@ -282,6 +285,7 @@ public:
     }
 
 private:
+    std::atomic<bool> nativeRetired_{ false };
     // bthread::Mutex: locked from brpc handler bthreads (heartbeat/shm-ref paths) and from the
     // client-health thread; a std::mutex would park the worker pthread in futex and let
     // concurrent handler waits exhaust the brpc worker pool.
