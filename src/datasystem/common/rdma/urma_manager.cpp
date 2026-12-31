@@ -99,6 +99,26 @@ constexpr std::chrono::seconds ORPHAN_SWEEP_INTERVAL{60};
 constexpr size_t ORPHAN_SWEEP_BATCH = 2048;
 constexpr uint32_t ORPHAN_SWEEP_LOCK_WAIT_MS = 100;
 
+uint32_t GetUrmaManagerExperimentEnv(const char *name, uint32_t defaultValue)
+{
+    const char *value = std::getenv(name);
+    if (value == nullptr || *value == '\0') {
+        return defaultValue;
+    }
+    char *end = nullptr;
+    const auto parsed = std::strtoul(value, &end, 10);
+    if (end == value || *end != '\0') {
+        return defaultValue;
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
+bool UrmaExperimentDisableNumaExt()
+{
+    static const bool disabled = GetUrmaManagerExperimentEnv("DS_URMA_EXP_NO_NUMA_EXT", 0) != 0;
+    return disabled;
+}
+
 int64_t GetTraceOffsetUs(uint64_t timestampUs, uint64_t postUs)
 {
     if (timestampUs == URMA_TIMEOUT_LOG_INVALID_U64 || postUs == URMA_TIMEOUT_LOG_INVALID_U64) {
@@ -2605,17 +2625,18 @@ static urma_status_t PostJettyRw(const std::shared_ptr<UrmaJetty> &jetty, urma_o
         dst = { .sge = &remoteSge, .num_sge = 1 };
     }
 
+    const bool effectiveNumaExt = useNumaAffinity && !UrmaExperimentDisableNumaExt();
     bondp_jfs_wr_t bondp_wr{};
     urma_jfs_wr_t *base = &bondp_wr.base;
     base->opcode = opcode;
     base->flag = flag;
-    base->flag.bs.has_drv_ext = useNumaAffinity ? 1 : 0;
+    base->flag.bs.has_drv_ext = effectiveNumaExt ? 1 : 0;
     base->tjetty = targetJetty;
     base->user_ctx = userCtx;
     base->rw = { .src = src, .dst = dst, .target_hint = 0, .notify_data = 0 };
     base->next = nullptr;
-    bondp_wr.src_chip_id = src_chip_id;
-    bondp_wr.dst_chip_id = dst_chip_id;
+    bondp_wr.src_chip_id = effectiveNumaExt ? src_chip_id : 0;
+    bondp_wr.dst_chip_id = effectiveNumaExt ? dst_chip_id : 0;
 
     urma_jfs_wr_t *badWr = nullptr;
     INJECT_POINT_NO_RETURN("UrmaManager.PostJettyRwWithPermit");
@@ -3369,7 +3390,8 @@ Status UrmaManager::CreateGatherWriteEvent(
     if (firstPost) {
         context.logicalWriteCandidateChipId = numaConfig.candidateChipId;
     }
-    flag.bs.has_drv_ext = numaConfig.enabled ? 1 : 0;
+    const bool effectiveNumaExt = numaConfig.enabled && !UrmaExperimentDisableNumaExt();
+    flag.bs.has_drv_ext = effectiveNumaExt ? 1 : 0;
     urma_rw_wr_t rw = { .src = srcSg, .dst = dstSg, .target_hint = 0, .notify_data = 0 };
     const uint64_t requestId = GenerateReqId();
     auto &bondpWr = context.wrList[dstSgeIdx];
@@ -3381,8 +3403,8 @@ Status UrmaManager::CreateGatherWriteEvent(
     wr.user_ctx = requestId;
     wr.rw = rw;
     wr.next = nullptr;
-    bondpWr.src_chip_id = numaConfig.srcChipId;
-    bondpWr.dst_chip_id = dstChipId;
+    bondpWr.src_chip_id = effectiveNumaExt ? numaConfig.srcChipId : 0;
+    bondpWr.dst_chip_id = effectiveNumaExt ? dstChipId : 0;
     context.transmittedSrcChipIds[dstSgeIdx] = transmittedSrcChipId;
     std::shared_ptr<UrmaEvent> event;
     RETURN_IF_NOT_OK(CreateEvent(requestId, context.connection, context.laneLease, context.remoteAddress, writeSize,
